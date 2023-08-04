@@ -1933,6 +1933,23 @@ static int dsi_populate_dsc_params(struct msm_dsi_host *msm_host, struct drm_dsc
 		return ret;
 	}
 
+	/* DSC 1.2's first-line budget depends on the actual slice height. */
+	if (dsc->dsc_version_minor == 2) {
+		int first_line_bpg_offset;
+		int uncompressed_bpg_rate;
+
+		if (dsc->slice_height >= 8)
+			first_line_bpg_offset =
+				12 + (9 * min(34, dsc->slice_height - 8)) / 100;
+		else
+			first_line_bpg_offset = 2 * (dsc->slice_height - 1);
+
+		uncompressed_bpg_rate =
+			(3 * dsc->bits_per_component + (dsc->convert_rgb ? 0 : 2)) * 3;
+		dsc->first_line_bpg_offset = clamp(first_line_bpg_offset, 0,
+			uncompressed_bpg_rate - 3 * (dsc->bits_per_pixel >> 4));
+	}
+
 	dsc->initial_scale_value = drm_dsc_initial_scale_value(dsc);
 	dsc->line_buf_depth = dsc->bits_per_component + 1;
 
