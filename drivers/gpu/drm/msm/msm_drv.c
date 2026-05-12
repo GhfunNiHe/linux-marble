@@ -77,64 +77,12 @@ MODULE_PARM_DESC(transparent_hugepage, "Use a dedicated tmpfs mount point with T
 DECLARE_FAULT_ATTR(fail_gem_alloc);
 DECLARE_FAULT_ATTR(fail_gem_iova);
 
-static void msm_gem_thp_init(struct drm_device *dev)
+bool msm_gpu_use_separate_drm_dev(struct platform_device *pdev)
 {
-	int err;
+	if (!pdev)
+		return separate_gpu_kms;
 
-	if (!transparent_hugepage)
-		return;
-
-	err = drm_gem_huge_mnt_create(dev, "within_size");
-	if (drm_gem_get_huge_mnt(dev))
-		drm_info(dev, "Using Transparent Hugepage\n");
-	else if (err)
-		drm_warn(dev, "Can't use Transparent Hugepage (%d)\n", err);
-}
-
-static const struct of_device_id msm_gpu_match[];
-static inline bool msm_gpu_node_present(struct device_node *np)
-{
-	return np && of_device_is_available(np) && adreno_has_gpu(np);
-}
-
-static int msm_count_gpus(void)
-{
-	struct device_node *np;
-	int count = 0;
-
-	for_each_matching_node(np, msm_gpu_match) {
-		if (msm_gpu_node_present(np))
-			count++;
-	}
-
-	return count;
-}
-
-static bool msm_separate_gpu_kms_auto(void)
-{
-	int gpus = msm_count_gpus();
-	int display_subsystems = msm_count_mdss() + msm_count_mdp4();
-
-	if (gpus <= 0 || display_subsystems <= 0)
-		return false;
-
-	/* Single card if there is exactly one GPU and one display subsystem */
-	return gpus > 1 || display_subsystems > 1;
-}
-
-bool msm_separate_gpu_kms_components(void)
-{
-	if (msm_count_gpus() == 0)
-		return true;
-
-	switch (separate_gpu_kms) {
-	case 0:
-		return false;
-	case 1:
-		return true;
-	default:
-		return msm_separate_gpu_kms_auto();
-	}
+	return of_device_is_compatible(pdev->dev.of_node, "amd,imageon") || separate_gpu_kms;
 }
 
 static int msm_drm_uninit(struct device *dev, const struct component_ops *gpu_ops)
@@ -1114,7 +1062,7 @@ static int add_gpu_components(struct device *dev,
 static int msm_drm_bind(struct device *dev)
 {
 	return msm_drm_init(dev,
-			    msm_separate_gpu_kms_components() ?
+			    msm_gpu_use_separate_drm_dev(NULL) ?
 				    &msm_kms_driver :
 				    &msm_driver,
 			    NULL);
@@ -1153,7 +1101,7 @@ int msm_drv_probe(struct device *master_dev,
 			return ret;
 	}
 
-	if (!msm_separate_gpu_kms_components()) {
+	if (!msm_gpu_use_separate_drm_dev(NULL)) {
 		ret = add_gpu_components(master_dev, &match);
 		if (ret)
 			return ret;
