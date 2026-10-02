@@ -17,6 +17,7 @@
 #include <linux/sort.h>
 #include <linux/of_platform.h>
 #include <linux/rpmsg.h>
+#include <linux/soc/qcom/pdr.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/firmware/qcom/qcom_scm.h>
@@ -300,6 +301,7 @@ struct fastrpc_soc_data {
 };
 
 struct fastrpc_channel_ctx {
+	struct pdr_handle *pdr;
 	int domain_id;
 	int sesscount;
 	int vmcount;
@@ -2542,6 +2544,54 @@ static int fastrpc_init_reserved_mem(struct fastrpc_channel_ctx *cctx,
 				  cctx->vmperms, cctx->vmcount);
 }
 
+/* The listener owns static-PD recovery; this subscription provides the
+ * service registry acknowledgement required by the sensor firmware.
+ */
+static void fastrpc_pd_status(int state, char *service_path, void *priv)
+{
+	struct device *dev = priv;
+
+	dev_dbg(dev, "protection domain %s state %#x\n", service_path, state);
+}
+
+static int fastrpc_init_pdr(struct device *dev, struct fastrpc_channel_ctx *cctx)
+{
+	struct pdr_service *service;
+	const char *name, *path;
+	int ret;
+
+	if (!of_find_property(dev->of_node, "qcom,protection-domain", NULL))
+		return 0;
+
+	ret = of_property_count_strings(dev->of_node, "qcom,protection-domain");
+	if (ret != 2)
+		return -EINVAL;
+
+	ret = of_property_read_string_index(dev->of_node, "qcom,protection-domain", 0, &name);
+	if (ret)
+		return ret;
+	ret = of_property_read_string_index(dev->of_node, "qcom,protection-domain", 1, &path);
+	if (ret)
+		return ret;
+
+	cctx->pdr = pdr_handle_alloc(fastrpc_pd_status, dev);
+	if (IS_ERR(cctx->pdr)) {
+		ret = PTR_ERR(cctx->pdr);
+		cctx->pdr = NULL;
+		return ret;
+	}
+
+	service = pdr_add_lookup(cctx->pdr, name, path);
+	if (IS_ERR(service)) {
+		ret = PTR_ERR(service);
+		pdr_handle_release(cctx->pdr);
+		cctx->pdr = NULL;
+		return ret;
+	}
+
+	return 0;
+}
+
 static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 {
 	struct device *rdev = &rpdev->dev;
@@ -2643,6 +2693,12 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 	if (err)
 		goto err_deregister_fdev;
 
+	err = fastrpc_init_pdr(rdev, data);
+	if (err) {
+		of_platform_depopulate(rdev);
+		goto err_deregister_fdev;
+	}
+
 	return 0;
 
 err_deregister_fdev:
@@ -2674,6 +2730,10 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 	struct fastrpc_buf *buf, *b;
 	struct fastrpc_user *user;
 	unsigned long flags;
+
+	/* Stop PDR work while the device and channel context are still alive. */
+	if (cctx->pdr)
+		pdr_handle_release(cctx->pdr);
 
 	/* No invocations past this point */
 	spin_lock_irqsave(&cctx->lock, flags);
