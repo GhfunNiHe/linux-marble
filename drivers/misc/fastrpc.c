@@ -17,6 +17,7 @@
 #include <linux/sort.h>
 #include <linux/of_platform.h>
 #include <linux/rpmsg.h>
+#include <linux/soc/qcom/pdr.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/firmware/qcom/qcom_scm.h>
@@ -307,6 +308,7 @@ struct fastrpc_soc_data {
 };
 
 struct fastrpc_channel_ctx {
+	struct pdr_handle *pdr;
 	int domain_id;
 	int sesscount;
 	int vmcount;
@@ -2664,26 +2666,52 @@ static int fastrpc_init_reserved_mem(struct fastrpc_channel_ctx *cctx,
 				  cctx->vmperms, cctx->vmcount);
 }
 
-static void fastrpc_notify_users(struct fastrpc_user *user)
+/* The listener owns static-PD recovery; this subscription provides the
+ * service registry acknowledgement required by the sensor firmware.
+ */
+static void fastrpc_pd_status(int state, char *service_path, void *priv)
 {
-	struct fastrpc_invoke_ctx *ctx;
+	struct device *dev = priv;
 
-	spin_lock(&user->lock);
-	list_for_each_entry(ctx, &user->pending, node) {
-		ctx->retval = -EPIPE;
-		complete(&ctx->work);
-		fastrpc_context_schedule_put_work(ctx);
+	dev_dbg(dev, "protection domain %s state %#x\n", service_path, state);
+}
+
+static int fastrpc_init_pdr(struct device *dev, struct fastrpc_channel_ctx *cctx)
+{
+	struct pdr_service *service;
+	const char *name, *path;
+	int ret;
+
+	if (!of_find_property(dev->of_node, "qcom,protection-domain", NULL))
+		return 0;
+
+	ret = of_property_count_strings(dev->of_node, "qcom,protection-domain");
+	if (ret != 2)
+		return -EINVAL;
+
+	ret = of_property_read_string_index(dev->of_node, "qcom,protection-domain", 0, &name);
+	if (ret)
+		return ret;
+	ret = of_property_read_string_index(dev->of_node, "qcom,protection-domain", 1, &path);
+	if (ret)
+		return ret;
+
+	cctx->pdr = pdr_handle_alloc(fastrpc_pd_status, dev);
+	if (IS_ERR(cctx->pdr)) {
+		ret = PTR_ERR(cctx->pdr);
+		cctx->pdr = NULL;
+		return ret;
 	}
-	/*
-	 * Invoker ref for a parked context is released by fastrpc_user_free()
-	 * or fastrpc_device_release(); this only drops the worker ref.
-	 */
-	list_for_each_entry(ctx, &user->interrupted, node) {
-		ctx->retval = -EPIPE;
-		complete(&ctx->work);
-		fastrpc_context_schedule_put_work(ctx);
+
+	service = pdr_add_lookup(cctx->pdr, name, path);
+	if (IS_ERR(service)) {
+		ret = PTR_ERR(service);
+		pdr_handle_release(cctx->pdr);
+		cctx->pdr = NULL;
+		return ret;
 	}
-	spin_unlock(&user->lock);
+
+	return 0;
 }
 
 static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
@@ -2788,6 +2816,12 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 		goto err_depopulate;
 	}
 
+	err = fastrpc_init_pdr(rdev, data);
+	if (err) {
+		of_platform_depopulate(rdev);
+		goto err_deregister_fdev;
+	}
+
 	return 0;
 
 err_deregister_fdev:
@@ -2822,6 +2856,17 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 	struct fastrpc_channel_ctx *cctx = dev_get_drvdata(&rpdev->dev);
 	struct fastrpc_user *user;
 	unsigned long flags;
+
+	/* Stop PDR work while the device and channel context are still alive. */
+	if (cctx->pdr)
+		pdr_handle_release(cctx->pdr);
+
+	/* No invocations past this point */
+	spin_lock_irqsave(&cctx->lock, flags);
+	cctx->rpdev = NULL;
+	list_for_each_entry(user, &cctx->users, user)
+		fastrpc_notify_users(user);
+	spin_unlock_irqrestore(&cctx->lock, flags);
 
 	if (cctx->fdevice)
 		misc_deregister(&cctx->fdevice->miscdev);
