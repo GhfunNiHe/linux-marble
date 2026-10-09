@@ -617,8 +617,8 @@ dsi_adjust_pclk_for_compression(const struct drm_display_mode *mode,
 	if (is_bonded_dsi)
 		hdisplay /= 2;
 
-	new_hdisplay = DIV_ROUND_UP(hdisplay * drm_dsc_get_bpp_int(dsc),
-				    dsc->bits_per_component * 3);
+	/* 24 bits per pclk on the DPU->DSI bus, independent of bpc */
+	new_hdisplay = DIV_ROUND_UP(hdisplay * drm_dsc_get_bpp_int(dsc), 24);
 
 	if (is_bonded_dsi)
 		new_hdisplay *= 2;
@@ -1067,8 +1067,12 @@ static void dsi_timing_setup(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
 		 */
 		h_total -= hdisplay;
 		if (wide_bus_enabled) {
+			/*
+			 * marble: keep video mode at 24 bits per pclk to match
+			 * the DPU timing and pclk adjustment (proven on 10bpc).
+			 */
 			if (msm_host->mode_flags & MIPI_DSI_MODE_VIDEO)
-				bits_per_pclk = dsc->bits_per_component * 3;
+				bits_per_pclk = 24;
 			else
 				bits_per_pclk = 48;
 		} else {
@@ -1916,21 +1920,27 @@ static int dsi_populate_dsc_params(struct msm_dsi_host *msm_host, struct drm_dsc
 		return -EOPNOTSUPP;
 	}
 
-	switch (dsc->dsc_version_minor) {
-	case 1:
-		/* Keep the existing pre-SCR parameters for DSC 1.1 panels. */
-		ret = drm_dsc_setup_rc_params(dsc, DRM_DSC_1_1_PRE_SCR);
-		break;
-	case 2:
-		/* DSI currently supplies RGB input, without native 4:2:x. */
-		ret = drm_dsc_setup_rc_params(dsc, DRM_DSC_1_2_444);
-		break;
-	default:
-		ret = -EOPNOTSUPP;
-	}
-	if (ret) {
-		DRM_DEV_ERROR(&msm_host->pdev->dev, "could not find DSC RC parameters\n");
-		return ret;
+	/*
+	 * Some panels (e.g. Novatek DDICs) have a fixed decoder config and
+	 * provide matching RC parameters themselves; don't overwrite them.
+	 */
+	if (!dsc->rc_range_params[DSC_NUM_BUF_RANGES - 1].range_max_qp) {
+		switch (dsc->dsc_version_minor) {
+		case 1:
+			/* Keep the existing pre-SCR parameters for DSC 1.1 panels. */
+			ret = drm_dsc_setup_rc_params(dsc, DRM_DSC_1_1_PRE_SCR);
+			break;
+		case 2:
+			/* DSI currently supplies RGB input, without native 4:2:x. */
+			ret = drm_dsc_setup_rc_params(dsc, DRM_DSC_1_2_444);
+			break;
+		default:
+			ret = -EOPNOTSUPP;
+		}
+		if (ret) {
+			DRM_DEV_ERROR(&msm_host->pdev->dev, "could not find DSC RC parameters\n");
+			return ret;
+		}
 	}
 
 	/* DSC 1.2's first-line budget depends on the actual slice height. */
