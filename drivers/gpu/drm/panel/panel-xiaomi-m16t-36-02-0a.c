@@ -342,7 +342,8 @@ static int xiaomi_m16t_probe(struct mipi_dsi_device *dsi)
 	dsi->lanes = 4;
 	dsi->format = MIPI_DSI_FMT_RGB888;
 	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_BURST |
-			  MIPI_DSI_CLOCK_NON_CONTINUOUS | MIPI_DSI_MODE_LPM;
+			  MIPI_DSI_CLOCK_NON_CONTINUOUS | MIPI_DSI_MODE_LPM |
+			  MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT;
 
 	ctx->panel.prepare_prev_first = true;
 
@@ -359,8 +360,10 @@ static int xiaomi_m16t_probe(struct mipi_dsi_device *dsi)
 	ctx->dsc.dsc_version_major = 1;
 	ctx->dsc.dsc_version_minor = 2;
 
-	/* stock qcom,mdss-dsc-slice-per-pkt = <2>: one packet per line */
-	dsi->dsc_slice_per_pkt = 2;
+	/*
+	 * stock qcom,mdss-dsc-slice-per-pkt = <2>: one packet per line;
+	 * MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT selects slice_count (2) per packet.
+	 */
 	ctx->dsc.slice_height = 20;
 	ctx->dsc.slice_width = 540;
 	/*
