@@ -39,6 +39,11 @@ properties:
           - const: qcom,sm8550-ufshc
           - const: qcom,ufshc
       - items:
+          - const: qcom,sm8475-ufshc
+          - const: qcom,sm8450-ufshc
+          - const: qcom,ufshc
+          - const: jedec,ufs-2.0
+      - items:
           - enum:
               - qcom,milos-ufshc
               - qcom,msm8998-ufshc
