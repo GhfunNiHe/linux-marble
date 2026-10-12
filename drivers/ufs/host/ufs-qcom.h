@@ -27,6 +27,7 @@
 /* bit and mask definitions for PA_VS_CLK_CFG_REG attribute */
 #define PA_VS_CLK_CFG_REG      0x9004
 #define PA_VS_CLK_CFG_REG_MASK GENMASK(8, 0)
+#define PA_VS_CLK_CFG_REG_HW_CGC_EN	BIT(8)
 
 /* bit and mask definitions for DL_VS_CLK_CFG attribute */
 #define DL_VS_CLK_CFG          0xA00B
@@ -191,6 +192,9 @@ enum {
 /* bit definition for UFS_UFS_TEST_BUS_CTRL_n */
 #define TEST_BUS_SUB_SEL_MASK	GENMASK(4, 0)  /* All XXX_SEL fields are 5 bits wide */
 
+/* bit definition for UFS_TEST_BUS_CTRL_2 */
+#define TEST_BUS_CTRL_2_HCI_SEL_TURBO	BIT(4)
+
 /* bit definition for UFS Shared ICE config */
 #define UFS_QCOM_CAP_ICE_CONFIG BIT(0)
 
@@ -221,6 +225,9 @@ enum {
 #define UNIPRO_CORE_CLK_FREQ_300_MHZ           300
 #define UNIPRO_CORE_CLK_FREQ_201_5_MHZ         202
 #define UNIPRO_CORE_CLK_FREQ_403_MHZ           403
+
+/* Highest UFS core clock frequency at the NOM (non-turbo) voltage corner */
+#define UFS_QCOM_NOM_FREQ	(300 * HZ_PER_MHZ)
 
 /* TX_HSG1_SYNC_LENGTH attr value */
 #define PA_TX_HSG1_SYNC_LENGTH_VAL	0x4A
@@ -334,6 +341,7 @@ struct ufs_qcom_host {
 	struct clk *rx_lane0_sync_clk;
 	struct clk *rx_lane1_sync_clk;
 	bool is_lane_clks_enabled;
+	bool turbo_mode;
 
 	struct icc_path *icc_ddr;
 	struct icc_path *icc_cpu;
@@ -368,6 +376,8 @@ struct ufs_qcom_host {
 struct ufs_qcom_drvdata {
 	enum ufshcd_quirks quirks;
 	bool no_phy_retention;
+	/* core clocks above UFS_QCOM_NOM_FREQ need the turbo configuration */
+	bool turbo_mode;
 	const struct ufs_hba_variant_ops *vops;
 };
 
