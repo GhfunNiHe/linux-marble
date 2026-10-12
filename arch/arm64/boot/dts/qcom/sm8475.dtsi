@@ -137,15 +137,41 @@
 };
 
 &ufs_mem_hc {
-	freq-table-hz =
-		<75000000 850000000>,
-		<0 0>,
-		<0 0>,
-		<75000000 850000000>,
-		<75000000 850000000>,
-		<0 0>,
-		<0 0>,
-		<0 0>;
+	compatible = "qcom,sm8475-ufshc", "qcom,sm8450-ufshc", "qcom,ufshc",
+		     "jedec,ufs-2.0";
+
+	/delete-property/ freq-table-hz;
+
+	required-opps = <&rpmhpd_opp_nom>;
+	operating-points-v2 = <&ufs_opp_table>;
+
+	ufs_opp_table: opp-table {
+		compatible = "operating-points-v2";
+
+		opp-75000000 {
+			opp-hz = /bits/ 64 <75000000>,
+				 /bits/ 64 <0>,
+				 /bits/ 64 <0>,
+				 /bits/ 64 <75000000>,
+				 /bits/ 64 <0>,
+				 /bits/ 64 <0>,
+				 /bits/ 64 <0>,
+				 /bits/ 64 <0>;
+			required-opps = <&rpmhpd_opp_low_svs>;
+		};
+
+		opp-850000000 {
+			opp-hz = /bits/ 64 <850000000>,
+				 /bits/ 64 <0>,
+				 /bits/ 64 <0>,
+				 /bits/ 64 <850000000>,
+				 /bits/ 64 <0>,
+				 /bits/ 64 <0>,
+				 /bits/ 64 <0>,
+				 /bits/ 64 <0>;
+			required-opps = <&rpmhpd_opp_turbo_l1>;
+		};
+	};
 };
 
 &videocc {
