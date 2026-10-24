@@ -110,12 +110,6 @@ enum hfi_seq_header_mode {
 	HFI_SEQ_HEADER_METADATA			= 0x00000008,
 };
 
-enum hfi_syncframe_request_mode {
-	HFI_SYNC_FRAME_REQUEST_WITHOUT_SEQ_HDR	= 0x00000001,
-	HFI_SYNC_FRAME_REQUEST_WITH_PREFIX_SEQ_HDR	= 0x00000002,
-};
-
-#define HFI_PROP_REQUEST_SYNC_FRAME		0x03000145
 #define HFI_PROP_SEQ_HEADER_MODE		0x03000149
 
 enum hfi_rotation {

@@ -1208,16 +1208,6 @@ static const struct platform_inst_fw_cap inst_fw_cap_sm8550_enc[] = {
 		.value = 0,
 	},
 	{
-		.cap_id = REQUEST_I_FRAME,
-		.min = 0,
-		.max = 0,
-		.step_or_mask = 0,
-		.value = 0,
-		.hfi_id = HFI_PROP_REQUEST_SYNC_FRAME,
-		.flags = CAP_FLAG_INPUT_PORT | CAP_FLAG_DYNAMIC_ALLOWED,
-		.set = iris_set_req_sync_frame_gen2,
-	},
-	{
 		.cap_id = BITRATE,
 		.min = 1,
 		.max = BITRATE_MAX,
