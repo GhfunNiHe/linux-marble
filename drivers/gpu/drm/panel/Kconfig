@@ -1417,6 +1417,18 @@ config DRM_PANEL_XIAOMI_M16T_36_02_0A
 	  Say Y here to enable support for the 1080x2400 120Hz DSC panel
 	  used in the Xiaomi Poco F5 / Redmi Note 12 Turbo (marble).
 
+config DRM_PANEL_XIAOMI_M16T_36_0D_0B
+	tristate "Xiaomi marble M16T 36 0d 0b DSC video mode panel"
+	depends on OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	select DRM_DISPLAY_DSC_HELPER
+	select DRM_DISPLAY_HELPER
+	help
+	  Say Y here to enable support for the "36 0d 0b" variant of the
+	  1080x2400 120Hz DSC panel used in the Xiaomi Poco F5 / Redmi Note 12
+	  Turbo (marble).
+
 config DRM_PANEL_XINPENG_XPP055C272
 	tristate "Xinpeng XPP055C272 panel driver"
 	depends on OF
