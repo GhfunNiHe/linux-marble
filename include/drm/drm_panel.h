@@ -37,13 +37,12 @@ struct dentry;
 struct device_node;
 struct drm_bridge;
 struct drm_connector;
-struct drm_display_mode;
+struct drm_device;
 struct drm_panel_follower;
 struct drm_panel;
 struct display_timing;
 
 enum drm_panel_orientation;
-enum drm_mode_status;
 
 /**
  * struct drm_panel_funcs - perform operations on a given panel

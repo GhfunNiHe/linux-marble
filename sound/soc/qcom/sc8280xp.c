@@ -107,6 +107,9 @@ struct qcom_snd_soc_common {
 	snd_pcm_format_t tdm_format;
 	/* TDM backends need an LPASS core vote ("tdm-vote" clock) */
 	bool tdm_hw_vote;
+	const struct sc8280xp_dai_data *dai_data;
+	size_t num_dai_data;
+	int (*snd_init)(struct snd_soc_pcm_runtime *rtd);
 	int (*snd_prepare)(struct snd_pcm_substream *substream);
 };
 
@@ -165,6 +168,20 @@ static const struct snd_kcontrol_new sc8280xp_earpiece_control =
 	SOC_SINGLE_BOOL_EXT("Speaker Earpiece Switch", 0,
 			    sc8280xp_earpiece_get, sc8280xp_earpiece_put);
 
+static const struct sc8280xp_dai_data *
+sc8280xp_get_dai_data(const struct qcom_snd_soc_common *common,
+		      unsigned int id)
+{
+	size_t i;
+
+	for (i = 0; i < common->num_dai_data; i++) {
+		if (common->dai_data[i].id == id)
+			return &common->dai_data[i];
+	}
+
+	return NULL;
+}
+
 static inline int sc8280xp_get_mclk_freq(struct snd_pcm_hw_params *params)
 {
 	int rate = params_rate(params);
@@ -206,6 +223,12 @@ static int sc8280xp_tdm_hw_params(struct snd_pcm_substream *substream,
 
 	if (q6apm_voice_backend_link(rtd))
 		return 0;
+
+	dai_data = sc8280xp_get_dai_data(data->priv, cpu_dai->id);
+	if (dai_data) {
+		codec_sysclk_set = dai_data->codec_sysclk_set;
+		mi2s_bclk_enable = dai_data->mi2s_bclk_enable;
+	}
 
 	ret = qcom_snd_get_dai_tdm_slots(rtd, &cpu_cfg, &codec_cfg);
 	if (ret)
@@ -631,6 +654,19 @@ static void sc8280xp_snd_shutdown(struct snd_pcm_substream *substream)
 	}
 }
 
+static void sc8280xp_snd_exit(struct snd_soc_pcm_runtime *rtd)
+{
+	struct sc8280xp_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+	const struct sc8280xp_dai_data *dai_data;
+
+	dai_data = sc8280xp_get_dai_data(data->priv, cpu_dai->id);
+	if (dai_data && dai_data->jack_setup == SC8280XP_JACK_SETUP_CODEC) {
+		qcom_snd_headset_jack_cleanup(rtd);
+		data->jack_setup = false;
+	}
+}
+
 static const struct snd_soc_ops sc8280xp_be_ops = {
 	.startup = sc8280xp_snd_startup,
 	.shutdown = sc8280xp_snd_shutdown,
@@ -763,6 +799,9 @@ static int sc8280xp_snd_late_probe(struct snd_soc_card *card)
 	return snd_ctl_add(card->snd_card, master);
 }
 
+static const struct qcom_snd_soc_common monza_priv_data;
+static const struct qcom_snd_soc_common qcs8275_priv_data;
+
 static int sc8280xp_platform_probe(struct platform_device *pdev)
 {
 	struct snd_soc_card *card;
@@ -782,6 +821,15 @@ static int sc8280xp_platform_probe(struct platform_device *pdev)
 	data->priv = of_device_get_match_data(dev);
 	if (!data->priv)
 		return -ENODEV;
+
+	/*
+	 * Legacy monaco-arduino-monza DTBs used the generic
+	 * "qcom,qcs8275-sndcard" compatible before "arduino,monza-sndcard"
+	 * was introduced.
+	 */
+	if (data->priv == &qcs8275_priv_data &&
+	    of_machine_is_compatible("arduino,monza"))
+		data->priv = &monza_priv_data;
 
 	if (data->priv->tdm_hw_vote) {
 		data->tdm_vote = devm_clk_get(dev, "tdm-vote");

@@ -2666,8 +2666,9 @@ static int fastrpc_init_reserved_mem(struct fastrpc_channel_ctx *cctx,
 				  cctx->vmperms, cctx->vmcount);
 }
 
-/* The listener owns static-PD recovery; this subscription provides the
- * service registry acknowledgement required by the sensor firmware.
+/*
+ * The listener handles static-PD recovery. The sensor firmware also
+ * requires a service registry acknowledgment from the driver.
  */
 static void fastrpc_pd_status(int state, char *service_path, void *priv)
 {
@@ -2712,6 +2713,28 @@ static int fastrpc_init_pdr(struct device *dev, struct fastrpc_channel_ctx *cctx
 	}
 
 	return 0;
+}
+
+static void fastrpc_notify_users(struct fastrpc_user *user)
+{
+	struct fastrpc_invoke_ctx *ctx;
+
+	spin_lock(&user->lock);
+	list_for_each_entry(ctx, &user->pending, node) {
+		ctx->retval = -EPIPE;
+		complete(&ctx->work);
+		fastrpc_context_schedule_put_work(ctx);
+	}
+	/*
+	 * Invoker ref for a parked context is released by fastrpc_user_free()
+	 * or fastrpc_device_release(); this only drops the worker ref.
+	 */
+	list_for_each_entry(ctx, &user->interrupted, node) {
+		ctx->retval = -EPIPE;
+		complete(&ctx->work);
+		fastrpc_context_schedule_put_work(ctx);
+	}
+	spin_unlock(&user->lock);
 }
 
 static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
@@ -2817,10 +2840,8 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 	}
 
 	err = fastrpc_init_pdr(rdev, data);
-	if (err) {
-		of_platform_depopulate(rdev);
+	if (err)
 		goto err_deregister_fdev;
-	}
 
 	return 0;
 
@@ -2860,13 +2881,6 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 	/* Stop PDR work while the device and channel context are still alive. */
 	if (cctx->pdr)
 		pdr_handle_release(cctx->pdr);
-
-	/* No invocations past this point */
-	spin_lock_irqsave(&cctx->lock, flags);
-	cctx->rpdev = NULL;
-	list_for_each_entry(user, &cctx->users, user)
-		fastrpc_notify_users(user);
-	spin_unlock_irqrestore(&cctx->lock, flags);
 
 	if (cctx->fdevice)
 		misc_deregister(&cctx->fdevice->miscdev);

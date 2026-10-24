@@ -5,7 +5,6 @@
 #include <linux/clk.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/interconnect.h>
-#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_opp.h>
@@ -2189,10 +2188,7 @@ static void a6xx_gmu_destroy(struct a6xx_gpu *a6xx_gpu)
 
 	pm_runtime_force_suspend(gmu->dev);
 
-	/*
-	 * Since cxpd is a virt device, the devlink with gmu-dev will be removed
-	 * automatically when we do detach
-	 */
+	device_link_remove(gmu->dev, gmu->cxpd);
 	dev_pm_domain_detach(gmu->cxpd, false);
 
 	if (!IS_ERR_OR_NULL(gmu->gxpd)) {
@@ -2200,8 +2196,10 @@ static void a6xx_gmu_destroy(struct a6xx_gpu *a6xx_gpu)
 		dev_pm_domain_detach(gmu->gxpd, false);
 	}
 
-	if (!IS_ERR_OR_NULL(gmu->gmu_mxpd))
+	if (!IS_ERR_OR_NULL(gmu->gmu_mxpd)) {
+		device_link_remove(gmu->dev, gmu->gmu_mxpd);
 		dev_pm_domain_detach(gmu->gmu_mxpd, false);
+	}
 
 	if (!IS_ERR_OR_NULL(gmu->qmp))
 		qmp_put(gmu->qmp);
@@ -2217,9 +2215,6 @@ static void a6xx_gmu_destroy(struct a6xx_gpu *a6xx_gpu)
 		free_irq(gmu->gmu_irq, gmu);
 		free_irq(gmu->hfi_irq, gmu);
 	}
-
-	/* Drop reference taken in of_find_device_by_node */
-	put_device(gmu->dev);
 }
 
 static int cxpd_notifier_cb(struct notifier_block *nb,
@@ -2255,9 +2250,8 @@ static void __iomem *a6xx_gmu_get_mmio(struct platform_device *pdev, resource_si
 	return ret;
 }
 
-static int a6xx_gmu_wrapper_pdev_bind(struct a6xx_gpu *a6xx_gpu, struct device_node *node)
+static int a6xx_gmu_wrapper_pdev_bind(struct a6xx_gpu *a6xx_gpu, struct platform_device *pdev)
 {
-	struct platform_device *pdev = of_find_device_by_node(node);
 	struct adreno_gpu *adreno_gpu = &a6xx_gpu->base;
 	struct msm_gpu *gpu = &adreno_gpu->base;
 	struct a6xx_gmu *gmu = &a6xx_gpu->gmu;
@@ -2265,33 +2259,20 @@ static int a6xx_gmu_wrapper_pdev_bind(struct a6xx_gpu *a6xx_gpu, struct device_n
 	struct resource *res;
 	int ret;
 
-	if (!pdev)
-		return -ENODEV;
-
-	gmu->dev = &pdev->dev;
-
-	ret = of_dma_configure(gmu->dev, node, true);
-	if (ret)
-		return ret;
-
-	pm_runtime_enable(gmu->dev);
-
 	/* Mark legacy for manual SPTPRAC control */
 	gmu->legacy = true;
 
 	/* RGMU requires clocks */
 	ret = devm_clk_bulk_get_all(gmu->dev, &gmu->clocks);
 	if (ret < 0)
-		goto err_clk;
+		return ret;
 
 	gmu->nr_clocks = ret;
 
 	/* Map the GMU registers */
 	gmu->mmio = a6xx_gmu_get_mmio(pdev, &start);
-	if (IS_ERR(gmu->mmio)) {
-		ret = PTR_ERR(gmu->mmio);
-		goto err_mmio;
-	}
+	if (IS_ERR(gmu->mmio))
+		return PTR_ERR(gmu->mmio);
 
 	res = platform_get_resource_byname(gpu->pdev, IORESOURCE_MEM, "kgsl_3d0_reg_memory");
 	if (!res) {
@@ -2322,12 +2303,9 @@ static int a6xx_gmu_wrapper_pdev_bind(struct a6xx_gpu *a6xx_gpu, struct device_n
 	gmu->gxpd = dev_pm_domain_attach_by_name(gmu->dev, "gx");
 	if (IS_ERR(gmu->gxpd)) {
 		ret = PTR_ERR(gmu->gxpd);
-		goto err_mmio;
+		device_link_remove(gmu->dev, gmu->cxpd);
+		goto detach_cxpd;
 	}
-
-	mutex_init(&gmu->lock);
-
-	gmu->initialized = true;
 
 	return 0;
 
@@ -2337,16 +2315,11 @@ detach_cxpd:
 err_mmio:
 	iounmap(gmu->mmio);
 
-err_clk:
-	/* Drop reference taken in of_find_device_by_node */
-	put_device(gmu->dev);
-
 	return ret;
 }
 
-static int a6xx_gmu_pdev_bind(struct a6xx_gpu *a6xx_gpu, struct device_node *node)
+static int a6xx_gmu_pdev_bind(struct a6xx_gpu *a6xx_gpu, struct platform_device *pdev)
 {
-	struct platform_device *pdev = of_find_device_by_node(node);
 	struct adreno_gpu *adreno_gpu = &a6xx_gpu->base;
 	struct msm_gpu *gpu = &adreno_gpu->base;
 	struct a6xx_gmu *gmu = &a6xx_gpu->gmu;
@@ -2356,29 +2329,18 @@ static int a6xx_gmu_pdev_bind(struct a6xx_gpu *a6xx_gpu, struct device_node *nod
 	struct resource *res;
 	int ret;
 
-	if (!pdev)
-		return -ENODEV;
-
-	gmu->dev = &pdev->dev;
-
-	ret = of_dma_configure(gmu->dev, node, true);
-	if (ret)
-		return ret;
-
 	/* Set GMU idle level */
 	gmu->idle_level = (adreno_gpu->info->quirks & ADRENO_QUIRK_IFPC) ?
 		GMU_IDLE_STATE_IFPC : GMU_IDLE_STATE_ACTIVE;
 
-	pm_runtime_enable(gmu->dev);
-
 	/* Get the list of clocks */
 	ret = a6xx_gmu_clocks_probe(gmu);
 	if (ret)
-		goto err_put_device;
+		return ret;
 
 	ret = a6xx_gmu_memory_probe(adreno_gpu->base.dev, gmu);
 	if (ret)
-		goto err_put_device;
+		return ret;
 
 
 	/* A660 now requires handling "prealloc requests" in GMU firmware
@@ -2498,9 +2460,9 @@ static int a6xx_gmu_pdev_bind(struct a6xx_gpu *a6xx_gpu, struct device_node *nod
 		goto err_mmio;
 	}
 
-	link = device_link_add(gmu->dev, gmu->cxpd,
-			       DL_FLAG_PM_RUNTIME | DL_FLAG_STATELESS);
-	if (!link) {
+	cx_link = device_link_add(gmu->dev, gmu->cxpd,
+				  DL_FLAG_PM_RUNTIME | DL_FLAG_STATELESS);
+	if (!cx_link) {
 		ret = -ENODEV;
 		goto detach_cxpd;
 	}
@@ -2513,7 +2475,8 @@ static int a6xx_gmu_pdev_bind(struct a6xx_gpu *a6xx_gpu, struct device_node *nod
 	}
 
 	if (gmu->gmu_mxpd) {
-		gmu_mx_link = device_link_add(gmu->dev, gmu->gmu_mxpd, DL_FLAG_PM_RUNTIME);
+		gmu_mx_link = device_link_add(gmu->dev, gmu->gmu_mxpd,
+					      DL_FLAG_PM_RUNTIME | DL_FLAG_STATELESS);
 		if (!gmu_mx_link) {
 			ret = -ENODEV;
 			goto detach_gmu_mxpd;
@@ -2550,9 +2513,6 @@ static int a6xx_gmu_pdev_bind(struct a6xx_gpu *a6xx_gpu, struct device_node *nod
 	/* Initialize RPMh */
 	a6xx_gmu_rpmh_init(gmu);
 
-	mutex_init(&gmu->lock);
-	gmu->initialized = true;
-
 	return 0;
 
 detach_gxpd:
@@ -2582,22 +2542,34 @@ err_mmio:
 
 err_memory:
 	a6xx_gmu_memory_free(gmu);
-err_put_device:
-	/* Drop reference taken in of_find_device_by_node */
-	put_device(gmu->dev);
-
 	return ret;
 }
 
 static int a6xx_gmu_bind(struct device *dev, struct device *master, void *data)
 {
-	int (*bind)(struct a6xx_gpu *gpu, struct device_node *node) = of_device_get_match_data(dev);
-	struct a6xx_gpu *a6xx_gpu = dev_get_drvdata(dev);
+	struct drm_device *drm = data;
+	struct msm_drm_private *priv = drm->dev_private;
+	struct msm_gpu *gpu = dev_to_gpu(&priv->gpu_pdev->dev);
+	struct a6xx_gpu *a6xx_gpu = to_a6xx_gpu(to_adreno_gpu(gpu));
+	struct a6xx_gmu *gmu = &a6xx_gpu->gmu;
+	int (*bind)(struct a6xx_gpu *gpu, struct platform_device *pdev);
+	int ret;
 
-	if (WARN_ON(!a6xx_gpu))
-		return -ENODEV;
+	bind = of_device_get_match_data(dev);
+	gmu->dev = dev;
+	mutex_init(&gmu->lock);
+	pm_runtime_enable(dev);
 
-	return bind(a6xx_gpu, dev->of_node);
+	ret = bind(a6xx_gpu, to_platform_device(dev));
+	if (ret) {
+		pm_runtime_disable(dev);
+		return ret;
+	}
+
+	gmu->initialized = true;
+	dev_set_drvdata(dev, a6xx_gpu);
+
+	return 0;
 }
 
 static void a6xx_gmu_unbind(struct device *dev, struct device *master, void *data)

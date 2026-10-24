@@ -77,18 +77,68 @@ MODULE_PARM_DESC(transparent_hugepage, "Use a dedicated tmpfs mount point with T
 DECLARE_FAULT_ATTR(fail_gem_alloc);
 DECLARE_FAULT_ATTR(fail_gem_iova);
 
-bool msm_gpu_use_separate_drm_dev(struct platform_device *pdev)
+static void msm_gem_thp_init(struct drm_device *dev)
 {
-	if (!pdev)
-		return separate_gpu_kms;
+	int err;
 
-	return of_device_is_compatible(pdev->dev.of_node, "amd,imageon") || separate_gpu_kms;
+	if (!transparent_hugepage)
+		return;
+
+	err = drm_gem_huge_mnt_create(dev, "within_size");
+	if (drm_gem_get_huge_mnt(dev))
+		drm_info(dev, "Using Transparent Hugepage\n");
+	else if (err)
+		drm_warn(dev, "Can't use Transparent Hugepage (%d)\n", err);
 }
 
-static int msm_drm_uninit(struct device *dev, const struct component_ops *gpu_ops)
+static const struct of_device_id msm_gpu_match[];
+static inline bool msm_gpu_node_present(struct device_node *np)
 {
-	struct platform_device *pdev = to_platform_device(dev);
-	struct msm_drm_private *priv = platform_get_drvdata(pdev);
+	return np && of_device_is_available(np) && adreno_has_gpu(np);
+}
+
+static int msm_count_gpus(void)
+{
+	struct device_node *np;
+	int count = 0;
+
+	for_each_matching_node(np, msm_gpu_match) {
+		if (msm_gpu_node_present(np))
+			count++;
+	}
+
+	return count;
+}
+
+static bool msm_separate_gpu_kms_auto(void)
+{
+	int gpus = msm_count_gpus();
+	int display_subsystems = msm_count_mdss() + msm_count_mdp4();
+
+	if (gpus <= 0 || display_subsystems <= 0)
+		return false;
+
+	/* Single card if there is exactly one GPU and one display subsystem */
+	return gpus > 1 || display_subsystems > 1;
+}
+
+bool msm_separate_gpu_kms_components(void)
+{
+	if (msm_count_gpus() == 0)
+		return true;
+
+	switch (separate_gpu_kms) {
+	case 0:
+		return false;
+	case 1:
+		return true;
+	default:
+		return msm_separate_gpu_kms_auto();
+	}
+}
+
+static void msm_drm_uninit(struct device *dev, struct msm_drm_private *priv)
+{
 	struct drm_device *ddev = priv->dev;
 
 	/*
@@ -111,21 +161,15 @@ static int msm_drm_uninit(struct device *dev, const struct component_ops *gpu_op
 	if (priv->kms)
 		msm_drm_kms_uninit(dev);
 
-	if (gpu_ops)
-		gpu_ops->unbind(dev, dev, NULL);
-	else
-		component_unbind_all(dev, ddev);
+	component_unbind_all(dev, ddev);
 
 	ddev->dev_private = NULL;
 	drm_dev_put(ddev);
-
-	return 0;
 }
 
 static int msm_drm_init(struct device *dev, const struct drm_driver *drv,
-			const struct component_ops *gpu_ops)
+			struct msm_drm_private *priv)
 {
-	struct msm_drm_private *priv = dev_get_drvdata(dev);
 	struct drm_device *ddev;
 	int ret;
 
@@ -169,10 +213,7 @@ static int msm_drm_init(struct device *dev, const struct drm_driver *drv,
 	dma_set_max_seg_size(dev, UINT_MAX);
 
 	/* Bind all our sub-components: */
-	if (gpu_ops)
-		ret = gpu_ops->bind(dev, dev, NULL);
-	else
-		ret = component_bind_all(dev, ddev);
+	ret = component_bind_all(dev, ddev);
 	if (ret)
 		goto err_put_dev;
 
@@ -202,7 +243,7 @@ static int msm_drm_init(struct device *dev, const struct drm_driver *drv,
 	return 0;
 
 err_msm_uninit:
-	msm_drm_uninit(dev, gpu_ops);
+	msm_drm_uninit(dev, priv);
 
 	return ret;
 
@@ -1042,40 +1083,31 @@ static const struct of_device_id msm_gpu_match[] = {
 	{ },
 };
 
-static int add_gpu_components(struct device *dev,
-			      struct component_match **matchptr)
+static int add_gpu_components(struct device *dev, struct component_match **matchptr,
+			      struct device_node *np)
 {
-	struct device_node *np, *gmu_np;
+	struct device_node *gmu_np __free(device_node) = of_parse_phandle(np, "qcom,gmu", 0);
 
-	np = of_find_matching_node(NULL, msm_gpu_match);
-	if (!np)
-		return 0;
-
-	if (msm_gpu_node_present(np))
-		drm_of_component_match_add(dev, matchptr, component_compare_of, np);
-
-	gmu_np = of_parse_phandle(np, "qcom,gmu", 0);
+	/* The GMU needs the GPU to be bound first. */
+	drm_of_component_match_add(dev, matchptr, component_compare_of, np);
 	if (of_device_is_available(gmu_np))
 		drm_of_component_match_add(dev, matchptr, component_compare_of, gmu_np);
 
-	of_node_put(gmu_np);
-	of_node_put(np);
-
-	return 0;
+	return PTR_ERR_OR_ZERO(*matchptr);
 }
 
 static int msm_drm_bind(struct device *dev)
 {
 	return msm_drm_init(dev,
-			    msm_gpu_use_separate_drm_dev(NULL) ?
+			    msm_separate_gpu_kms_components() ?
 				    &msm_kms_driver :
 				    &msm_driver,
-			    NULL);
+			    dev_get_drvdata(dev));
 }
 
 static void msm_drm_unbind(struct device *dev)
 {
-	msm_drm_uninit(dev, NULL);
+	msm_drm_uninit(dev, dev_get_drvdata(dev));
 }
 
 const struct component_master_ops msm_drm_ops = {
@@ -1106,10 +1138,18 @@ int msm_drv_probe(struct device *master_dev,
 			return ret;
 	}
 
-	if (!msm_gpu_use_separate_drm_dev(NULL)) {
-		ret = add_gpu_components(master_dev, &match);
-		if (ret)
-			return ret;
+	if (!msm_separate_gpu_kms_components()) {
+		struct device_node *np;
+
+		for_each_matching_node(np, msm_gpu_match) {
+			if (!msm_gpu_node_present(np))
+				continue;
+			ret = add_gpu_components(master_dev, &match, np);
+			of_node_put(np);
+			if (ret)
+				return ret;
+			break;
+		}
 	}
 
 	/* on all devices that I am aware of, iommu's which can map
@@ -1128,12 +1168,19 @@ int msm_drv_probe(struct device *master_dev,
 
 static int msm_gpu_drm_bind(struct device *dev)
 {
-	return msm_drm_init(dev, &msm_gpu_driver, NULL);
+	struct msm_drm_private *priv;
+
+	/* The GPU's driver data belongs to the Adreno SMMU interface. */
+	priv = devm_kzalloc_obj(dev, *priv);
+	if (!priv)
+		return -ENOMEM;
+
+	return msm_drm_init(dev, &msm_gpu_driver, priv);
 }
 
 static void msm_gpu_drm_unbind(struct device *dev)
 {
-	msm_drm_uninit(dev, NULL);
+	msm_drm_uninit(dev, dev_to_gpu(dev)->dev->dev_private);
 }
 
 static const struct component_master_ops msm_gpu_drm_ops = {
@@ -1143,15 +1190,8 @@ static const struct component_master_ops msm_gpu_drm_ops = {
 
 int msm_gpu_probe(struct platform_device *pdev)
 {
-	struct msm_drm_private *priv;
 	struct component_match *match = NULL;
 	int ret;
-
-	priv = devm_kzalloc_obj(&pdev->dev, *priv);
-	if (!priv)
-		return -ENOMEM;
-
-	platform_set_drvdata(pdev, priv);
 
 	/* on all devices that I am aware of, iommu's which can map
 	 * any address the cpu can see are used:
@@ -1160,7 +1200,7 @@ int msm_gpu_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	ret = add_gpu_components(&pdev->dev, &match);
+	ret = add_gpu_components(&pdev->dev, &match, pdev->dev.of_node);
 	if (ret)
 		return ret;
 

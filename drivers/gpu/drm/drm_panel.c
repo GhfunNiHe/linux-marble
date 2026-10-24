@@ -147,7 +147,7 @@ static void panel_bridge_atomic_enable(struct drm_bridge *bridge,
 	struct drm_panel *panel = drm_bridge_to_panel(bridge);
 	struct drm_encoder *encoder = bridge->encoder;
 	struct drm_crtc *crtc;
-	struct drm_crtc_state *old_crtc_state;
+	struct drm_crtc_state *old_crtc_state, *new_crtc_state;
 
 	crtc = drm_atomic_get_new_crtc_for_encoder(atomic_state, encoder);
 	if (!crtc)
@@ -157,7 +157,8 @@ static void panel_bridge_atomic_enable(struct drm_bridge *bridge,
 	if (old_crtc_state && old_crtc_state->self_refresh_active)
 		return;
 
-	drm_panel_enable(panel);
+	new_crtc_state = drm_atomic_get_new_crtc_state(atomic_state, crtc);
+	drm_panel_enable_for_mode(panel, new_crtc_state ? &new_crtc_state->mode : NULL);
 }
 
 static void panel_bridge_atomic_disable(struct drm_bridge *bridge,
@@ -216,9 +217,23 @@ static void panel_bridge_debugfs_init(struct drm_bridge *bridge,
 		panel->funcs->debugfs_init(panel, root);
 }
 
+static enum drm_mode_status
+panel_bridge_mode_valid(struct drm_bridge *bridge,
+			const struct drm_display_info *info,
+			const struct drm_display_mode *mode)
+{
+	struct drm_panel *panel = drm_bridge_to_panel(bridge);
+
+	if (panel->funcs->mode_valid)
+		return panel->funcs->mode_valid(panel, mode);
+
+	return MODE_OK;
+}
+
 static const struct drm_bridge_funcs panel_bridge_bridge_funcs = {
 	.attach = panel_bridge_attach,
 	.detach = panel_bridge_detach,
+	.mode_valid = panel_bridge_mode_valid,
 	.atomic_pre_enable = panel_bridge_atomic_pre_enable,
 	.atomic_enable = panel_bridge_atomic_enable,
 	.atomic_disable = panel_bridge_atomic_disable,
