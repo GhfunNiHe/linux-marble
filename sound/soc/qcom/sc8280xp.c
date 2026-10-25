@@ -73,9 +73,10 @@ struct qcom_snd_soc_common {
 	bool mi2s_mclk_enable;
 	bool mi2s_bclk_enable;
 	bool wcd_jack;
-	/* TDM backend rate and sample format; 0 keeps 48 kHz S16_LE */
+	/* TDM backend rate, sample format and channels; 0 keeps 48 kHz S16_LE stereo */
 	unsigned int tdm_rate;
 	snd_pcm_format_t tdm_format;
+	unsigned int tdm_channels;
 	/* TDM backends need an LPASS core vote ("tdm-vote" clock) */
 	bool tdm_hw_vote;
 	int (*snd_prepare)(struct snd_pcm_substream *substream);
@@ -254,6 +255,8 @@ static int sc8280xp_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 			snd_mask_none(fmt);
 			snd_mask_set_format(fmt, data->priv->tdm_format);
 		}
+		if (data->priv->tdm_channels)
+			channels->min = channels->max = data->priv->tdm_channels;
 		break;
 	default:
 		break;
@@ -657,8 +660,12 @@ static const struct qcom_snd_soc_common sm8450_priv_data = {
  * Xiaomi Poco F5 / Redmi Note 12 Turbo (marble): two AW88263S speaker
  * amplifiers on the tertiary TDM interface, run like stock at 96 kHz with
  * 32-bit samples in four 32-bit slots; the interface needs the LPASS core
- * vote of stock "qcom,mi2s-tdm-is-hw-vote-needed". The SM8450 card name
- * keeps the qcom/sm8450 topology and UCM directories.
+ * vote of stock "qcom,mi2s-tdm-is-hw-vote-needed". As the stock group
+ * device ("channels 3, slot_mask 7"), the backend carries three channels:
+ * slot 0 top, slot 1 bottom, and slot 2, which the top amplifier's ACF
+ * uses as TDM ultrasound input (SYSCTRL ULS_MODE = TDM), is driven rather
+ * than left idle. The SM8450 card name keeps the qcom/sm8450 topology and
+ * UCM directories.
  */
 static const struct qcom_snd_soc_common marble_priv_data = {
 	.driver_name = "sm8450",
@@ -672,6 +679,7 @@ static const struct qcom_snd_soc_common marble_priv_data = {
 			 SND_SOC_DAIFMT_I2S,
 	.tdm_rate = 96000,
 	.tdm_format = SNDRV_PCM_FORMAT_S32_LE,
+	.tdm_channels = 3,
 	.tdm_hw_vote = true,
 };
 

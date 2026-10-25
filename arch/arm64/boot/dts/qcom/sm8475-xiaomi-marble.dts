@@ -1104,8 +1104,9 @@
 /*
  * Speakers: 2x Awinic AW88263S (register compatible with AW88261) on i2c15,
  * fed by the tertiary TDM interface like stock ("TDM-LPAIF-RX-TERTIARY"):
- * 96 kHz, 32-bit samples, 4 x 32-bit slots (slots 0/1 carry the two amps),
- * short frame sync; the amps' interface registers come from their ACF.
+ * 96 kHz, 32-bit samples, 4 x 32-bit slots, slots 0-2 active (slot 0 top,
+ * slot 1 bottom, slot 2 the top amp's TDM ultrasound input), short frame
+ * sync; the amps' interface registers come from their ACF.
  * 0x34 = top (also the earpiece, see gpio52), 0x35 = bottom. Pins and gpios
  * from the stock device tree.
  */
@@ -1236,7 +1237,7 @@
 			sound-dai = <&q6apmbedai TERTIARY_TDM_RX_0>;
 			dai-tdm-slot-num = <4>;
 			dai-tdm-slot-width = <32>;
-			dai-tdm-slot-rx-mask = <1 1 0 0>;
+			dai-tdm-slot-rx-mask = <1 1 1 0>;
 		};
 
 		codec {
