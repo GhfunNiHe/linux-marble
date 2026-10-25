@@ -1185,17 +1185,6 @@
 	};
 };
 
-&q6apmbedai {
-	#address-cells = <1>;
-	#size-cells = <0>;
-
-	dai@56 {
-		reg = <TERTIARY_TDM_RX_0>;
-		clocks = <&q6prmcc LPASS_CLK_ID_TER_TDM_IBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
-		clock-names = "bclk";
-	};
-};
-
 &sound {
 	compatible = "xiaomi,marble-sndcard", "qcom,sm8450-sndcard";
 	model = "SM8475-Xiaomi-Marble";
@@ -1204,9 +1193,15 @@
 	pinctrl-0 = <&tert_mi2s_active>;
 	pinctrl-names = "default";
 
-	/* Stock: qcom,mi2s-tdm-is-hw-vote-needed for the tertiary interface */
-	clocks = <&q6prmcc LPASS_HW_MACRO_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
-	clock-names = "tdm-vote";
+	/*
+	 * Stock: qcom,mi2s-tdm-is-hw-vote-needed for the tertiary interface.
+	 * The card holds the TDM bit clock and the DCODEC vote (no longer
+	 * held by the runtime-PM LPASS macros) for the whole backend session.
+	 */
+	clocks = <&q6prmcc LPASS_HW_MACRO_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+		 <&q6prmcc LPASS_CLK_ID_TER_TDM_IBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+		 <&q6prmcc LPASS_HW_DCODEC_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
+	clock-names = "tdm-vote", "tdm-bclk", "tdm-dcodec-vote";
 
 	/* Analog mics on the WCD9385; ADCs feed the TX macro over SoundWire */
 	audio-routing = "AMIC1", "MIC BIAS1",
