@@ -613,6 +613,12 @@
 &remoteproc_slpi {
 	firmware-name = "qcom/sm8475/xiaomi/marble/slpi2.mdt";
 	status = "okay";
+
+	glink-edge {
+		fastrpc {
+			qcom,protection-domain = "tms/servreg", "msm/slpi/sensor_pd";
+		};
+	};
 };
 
 &i2c5 {
