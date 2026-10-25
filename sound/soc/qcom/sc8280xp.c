@@ -2,6 +2,8 @@
 // Copyright (c) 2022, Linaro Limited
 
 #include <dt-bindings/sound/qcom,q6afe.h>
+#include <linux/clk.h>
+#include <linux/gpio/consumer.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <sound/soc.h>
@@ -71,6 +73,11 @@ struct qcom_snd_soc_common {
 	bool mi2s_mclk_enable;
 	bool mi2s_bclk_enable;
 	bool wcd_jack;
+	/* TDM backend rate and sample format; 0 keeps 48 kHz S16_LE */
+	unsigned int tdm_rate;
+	snd_pcm_format_t tdm_format;
+	/* TDM backends need an LPASS core vote ("tdm-vote" clock) */
+	bool tdm_hw_vote;
 	int (*snd_prepare)(struct snd_pcm_substream *substream);
 };
 
@@ -80,6 +87,7 @@ struct sc8280xp_snd_data {
 	struct snd_soc_jack jack;
 	struct snd_soc_jack dp_jack[8];
 	const struct qcom_snd_soc_common *priv;
+	struct clk *tdm_vote;
 	bool jack_setup;
 };
 
@@ -218,6 +226,7 @@ static int sc8280xp_snd_init(struct snd_soc_pcm_runtime *rtd)
 static int sc8280xp_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 				     struct snd_pcm_hw_params *params)
 {
+	struct sc8280xp_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 	struct snd_interval *rate = hw_param_interval(params,
 					SNDRV_PCM_HW_PARAM_RATE);
@@ -235,6 +244,14 @@ static int sc8280xp_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 	case TX_CODEC_DMA_TX_2:
 	case TX_CODEC_DMA_TX_3:
 		channels->min = 1;
+		break;
+	case PRIMARY_TDM_RX_0 ... QUINARY_TDM_TX_7:
+		if (data->priv->tdm_rate)
+			rate->min = rate->max = data->priv->tdm_rate;
+		if (data->priv->tdm_format) {
+			snd_mask_none(fmt);
+			snd_mask_set_format(fmt, data->priv->tdm_format);
+		}
 		break;
 	default:
 		break;
@@ -368,9 +385,46 @@ static int sc8280xp_snd_hw_free(struct snd_pcm_substream *substream)
 	return qcom_snd_sdw_hw_free(substream, &data->stream_prepared[cpu_dai->id]);
 }
 
+static bool sc8280xp_is_tdm(struct snd_soc_dai *cpu_dai)
+{
+	return cpu_dai->id >= PRIMARY_TDM_RX_0 && cpu_dai->id <= QUINARY_TDM_TX_7;
+}
+
+static int sc8280xp_snd_startup(struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+	struct sc8280xp_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+	int ret;
+
+	if (sc8280xp_is_tdm(cpu_dai)) {
+		ret = clk_prepare_enable(data->tdm_vote);
+		if (ret)
+			return ret;
+	}
+
+	ret = qcom_snd_sdw_startup(substream);
+	if (ret && sc8280xp_is_tdm(cpu_dai))
+		clk_disable_unprepare(data->tdm_vote);
+
+	return ret;
+}
+
+static void sc8280xp_snd_shutdown(struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+	struct sc8280xp_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+
+	qcom_snd_sdw_shutdown(substream);
+
+	if (sc8280xp_is_tdm(cpu_dai))
+		clk_disable_unprepare(data->tdm_vote);
+}
+
 static const struct snd_soc_ops sc8280xp_be_ops = {
-	.startup = qcom_snd_sdw_startup,
-	.shutdown = qcom_snd_sdw_shutdown,
+	.startup = sc8280xp_snd_startup,
+	.shutdown = sc8280xp_snd_shutdown,
 	.hw_params = sc8280xp_snd_hw_params,
 	.hw_free = sc8280xp_snd_hw_free,
 	.prepare = sc8280xp_snd_prepare,
@@ -395,6 +449,7 @@ static int sc8280xp_platform_probe(struct platform_device *pdev)
 	struct snd_soc_card *card;
 	struct sc8280xp_snd_data *data;
 	struct device *dev = &pdev->dev;
+	struct gpio_desc *speaker_earpiece;
 	int ret;
 
 	card = devm_kzalloc(dev, sizeof(*card), GFP_KERNEL);
@@ -409,6 +464,23 @@ static int sc8280xp_platform_probe(struct platform_device *pdev)
 	data->priv = of_device_get_match_data(dev);
 	if (!data->priv)
 		return -ENODEV;
+
+	if (data->priv->tdm_hw_vote) {
+		data->tdm_vote = devm_clk_get(dev, "tdm-vote");
+		if (IS_ERR(data->tdm_vote))
+			return dev_err_probe(dev, PTR_ERR(data->tdm_vote),
+					     "failed to get tdm-vote clock\n");
+	}
+
+	/*
+	 * Speaker/earpiece output switch (Marble: the top amplifier drives
+	 * either the top speaker or the earpiece): select the speaker.
+	 */
+	speaker_earpiece = devm_gpiod_get_optional(dev, "speaker-earpiece",
+						   GPIOD_OUT_LOW);
+	if (IS_ERR(speaker_earpiece))
+		return dev_err_probe(dev, PTR_ERR(speaker_earpiece),
+				     "failed to get speaker-earpiece GPIO\n");
 
 	card->owner = THIS_MODULE;
 	card->dev = dev;
@@ -518,6 +590,28 @@ static const struct qcom_snd_soc_common sm8450_priv_data = {
 			 SND_SOC_DAIFMT_I2S,
 };
 
+/*
+ * Xiaomi Poco F5 / Redmi Note 12 Turbo (marble): two AW88263S speaker
+ * amplifiers on the tertiary TDM interface, run like stock at 96 kHz with
+ * 32-bit samples in four 32-bit slots; the interface needs the LPASS core
+ * vote of stock "qcom,mi2s-tdm-is-hw-vote-needed". The SM8450 card name
+ * keeps the qcom/sm8450 topology and UCM directories.
+ */
+static const struct qcom_snd_soc_common marble_priv_data = {
+	.driver_name = "sm8450",
+	.dapm_widgets = sc8280xp_dapm_widgets,
+	.num_dapm_widgets = ARRAY_SIZE(sc8280xp_dapm_widgets),
+	.wcd_jack = true,
+	.mi2s_mclk_enable = true,
+	.mi2s_bclk_enable = true,
+	.codec_dai_fmt = SND_SOC_DAIFMT_BC_FC |
+			 SND_SOC_DAIFMT_NB_NF |
+			 SND_SOC_DAIFMT_I2S,
+	.tdm_rate = 96000,
+	.tdm_format = SNDRV_PCM_FORMAT_S32_LE,
+	.tdm_hw_vote = true,
+};
+
 static const struct qcom_snd_soc_common sm8475_priv_data = {
 	.driver_name = "sm8475",
 	.dapm_widgets = sc8280xp_dapm_widgets,
@@ -576,6 +670,7 @@ static const struct of_device_id snd_sc8280xp_dt_match[] = {
 	{ .compatible = "qcom,sm8550-sndcard", .data = &sm8550_priv_data },
 	{ .compatible = "qcom,sm8650-sndcard", .data = &sm8650_priv_data },
 	{ .compatible = "qcom,sm8750-sndcard", .data = &sm8750_priv_data },
+	{ .compatible = "xiaomi,marble-sndcard", .data = &marble_priv_data },
 	{}
 };
 

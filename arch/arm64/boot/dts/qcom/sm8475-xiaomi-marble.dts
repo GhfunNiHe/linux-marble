@@ -1103,8 +1103,9 @@
 
 /*
  * Speakers: 2x Awinic AW88263S (register compatible with AW88261) on i2c15,
- * fed by the tertiary TDM interface like stock ("TDM-LPAIF-RX-TERTIARY"),
- * framed as I2S (2 x 32-bit slots, BCLK = 64 * fs) as set by the amp ACF.
+ * fed by the tertiary TDM interface like stock ("TDM-LPAIF-RX-TERTIARY"):
+ * 96 kHz, 32-bit samples, 4 x 32-bit slots (slots 0/1 carry the two amps),
+ * short frame sync; the amps' interface registers come from their ACF.
  * 0x34 = top (also the earpiece, see gpio52), 0x35 = bottom. Pins and gpios
  * from the stock device tree.
  */
@@ -1184,8 +1185,19 @@
 	};
 };
 
+&q6apmbedai {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	dai@56 {
+		reg = <TERTIARY_TDM_RX_0>;
+		clocks = <&q6prmcc LPASS_CLK_ID_TER_TDM_IBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
+		clock-names = "bclk";
+	};
+};
+
 &sound {
-	compatible = "qcom,sm8450-sndcard";
+	compatible = "xiaomi,marble-sndcard", "qcom,sm8450-sndcard";
 	model = "SM8475-Xiaomi-Marble";
 	speaker-earpiece-gpios = <&tlmm 52 GPIO_ACTIVE_HIGH>;
 
@@ -1193,15 +1205,8 @@
 	pinctrl-names = "default";
 
 	/* Stock: qcom,mi2s-tdm-is-hw-vote-needed for the tertiary interface */
-	clocks = <&q6prmcc LPASS_HW_MACRO_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
-		 <&q6prmcc LPASS_CLK_ID_TER_TDM_IBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
-	clock-names = "tdm-vote", "tdm-bclk";
-
-	/* Stock speaker TDM: 96 kHz, 4 x 32-bit slots, short frame sync */
-	qcom,tdm-slots = <4>;
-	qcom,tdm-slot-width = <32>;
-	qcom,tdm-rate = <96000>;
-	qcom,tdm-format = "dsp_a";
+	clocks = <&q6prmcc LPASS_HW_MACRO_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
+	clock-names = "tdm-vote";
 
 	/* Analog mics on the WCD9385; ADCs feed the TX macro over SoundWire */
 	audio-routing = "AMIC1", "MIC BIAS1",
@@ -1234,6 +1239,9 @@
 
 		cpu {
 			sound-dai = <&q6apmbedai TERTIARY_TDM_RX_0>;
+			dai-tdm-slot-num = <4>;
+			dai-tdm-slot-width = <32>;
+			dai-tdm-slot-rx-mask = <1 1 0 0>;
 		};
 
 		codec {
