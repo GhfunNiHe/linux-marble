@@ -88,6 +88,8 @@ struct sc8280xp_snd_data {
 	struct snd_soc_jack dp_jack[8];
 	const struct qcom_snd_soc_common *priv;
 	struct clk *tdm_vote;
+	struct clk *tdm_bclk;
+	struct clk *tdm_dcodec_vote;
 	bool jack_setup;
 };
 
@@ -390,6 +392,37 @@ static bool sc8280xp_is_tdm(struct snd_soc_dai *cpu_dai)
 	return cpu_dai->id >= PRIMARY_TDM_RX_0 && cpu_dai->id <= QUINARY_TDM_TX_7;
 }
 
+/*
+ * Card-held TDM bit clock ("tdm-bclk"): set to the backend rate times the
+ * DAI-node slot layout and enabled from backend startup to shutdown, so it
+ * runs before the DSP graph is opened and stops before the graph is torn
+ * down.
+ */
+static int sc8280xp_tdm_bclk_enable(struct snd_soc_pcm_runtime *rtd)
+{
+	struct sc8280xp_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+	struct qcom_snd_tdm_slot_cfg cpu_cfg;
+	struct qcom_snd_tdm_slot_cfg codec_cfg;
+	int ret;
+
+	if (!data->tdm_bclk)
+		return 0;
+
+	ret = qcom_snd_get_dai_tdm_slots(rtd, &cpu_cfg, &codec_cfg);
+	if (ret)
+		return ret;
+
+	if (!data->priv->tdm_rate || !cpu_cfg.slots || !cpu_cfg.slot_width)
+		return -EINVAL;
+
+	ret = clk_set_rate(data->tdm_bclk,
+			   data->priv->tdm_rate * cpu_cfg.slots * cpu_cfg.slot_width);
+	if (ret)
+		return ret;
+
+	return clk_prepare_enable(data->tdm_bclk);
+}
+
 static int sc8280xp_snd_startup(struct snd_pcm_substream *substream)
 {
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
@@ -401,11 +434,28 @@ static int sc8280xp_snd_startup(struct snd_pcm_substream *substream)
 		ret = clk_prepare_enable(data->tdm_vote);
 		if (ret)
 			return ret;
+
+		ret = clk_prepare_enable(data->tdm_dcodec_vote);
+		if (ret) {
+			clk_disable_unprepare(data->tdm_vote);
+			return ret;
+		}
+
+		ret = sc8280xp_tdm_bclk_enable(rtd);
+		if (ret) {
+			dev_err(rtd->dev, "failed to enable TDM bit clock: %d\n", ret);
+			clk_disable_unprepare(data->tdm_dcodec_vote);
+			clk_disable_unprepare(data->tdm_vote);
+			return ret;
+		}
 	}
 
 	ret = qcom_snd_sdw_startup(substream);
-	if (ret && sc8280xp_is_tdm(cpu_dai))
+	if (ret && sc8280xp_is_tdm(cpu_dai)) {
+		clk_disable_unprepare(data->tdm_bclk);
+		clk_disable_unprepare(data->tdm_dcodec_vote);
 		clk_disable_unprepare(data->tdm_vote);
+	}
 
 	return ret;
 }
@@ -418,8 +468,11 @@ static void sc8280xp_snd_shutdown(struct snd_pcm_substream *substream)
 
 	qcom_snd_sdw_shutdown(substream);
 
-	if (sc8280xp_is_tdm(cpu_dai))
+	if (sc8280xp_is_tdm(cpu_dai)) {
+		clk_disable_unprepare(data->tdm_bclk);
+		clk_disable_unprepare(data->tdm_dcodec_vote);
 		clk_disable_unprepare(data->tdm_vote);
+	}
 }
 
 static const struct snd_soc_ops sc8280xp_be_ops = {
@@ -470,6 +523,16 @@ static int sc8280xp_platform_probe(struct platform_device *pdev)
 		if (IS_ERR(data->tdm_vote))
 			return dev_err_probe(dev, PTR_ERR(data->tdm_vote),
 					     "failed to get tdm-vote clock\n");
+
+		data->tdm_bclk = devm_clk_get_optional(dev, "tdm-bclk");
+		if (IS_ERR(data->tdm_bclk))
+			return dev_err_probe(dev, PTR_ERR(data->tdm_bclk),
+					     "failed to get tdm-bclk clock\n");
+
+		data->tdm_dcodec_vote = devm_clk_get_optional(dev, "tdm-dcodec-vote");
+		if (IS_ERR(data->tdm_dcodec_vote))
+			return dev_err_probe(dev, PTR_ERR(data->tdm_dcodec_vote),
+					     "failed to get tdm-dcodec-vote clock\n");
 	}
 
 	/*
