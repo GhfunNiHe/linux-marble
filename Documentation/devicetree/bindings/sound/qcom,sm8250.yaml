@@ -75,14 +75,20 @@ properties:
     description: User visible long sound card name
 
   clocks:
-    maxItems: 1
+    minItems: 1
+    maxItems: 3
 
   clock-names:
+    minItems: 1
     items:
       - const: tdm-vote
+      - const: tdm-bclk
+      - const: tdm-dcodec-vote
     description:
       LPASS core vote held while a TDM backend is active, for boards whose
-      TDM interface needs it.
+      TDM interface needs it, optionally the TDM bit clock, requested by
+      the card for the whole backend session, and optionally the LPASS
+      digital codec core vote, held for the same session.
 
   speaker-earpiece-gpios:
     maxItems: 1
