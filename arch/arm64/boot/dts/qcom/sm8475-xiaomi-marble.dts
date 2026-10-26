@@ -436,6 +436,14 @@
 	};
 };
 
+&crypto {
+	/*
+	 * CRYPTO_DEV_QCE is BROKEN in 7.3: no driver binds this node, which would
+	 * keep the interconnect providers' sync_state() pending.
+	 */
+	status = "disabled";
+};
+
 &gpi_dma0 {
 	/*
 	 * iommus kept from sm8450.dtsi (SID 0x5b6, matches live stock): with
