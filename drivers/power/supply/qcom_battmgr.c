@@ -1055,6 +1055,13 @@ static int qcom_battmgr_usb_sm8350_update(struct qcom_battmgr *battmgr,
 		return -EINVAL;
 
 	prop = sm8350_usb_prop_map[psp];
+	/*
+	 * The SM8475 firmware reports the detected port type (SDP, CDP, DCP,
+	 * ...) as USB_ADAP_TYPE, as its vendor driver reads it; USB_TYPE
+	 * stays at SDP for any wired USB input.
+	 */
+	if (psp == POWER_SUPPLY_PROP_USB_TYPE && battmgr->bat_const_curr_id)
+		prop = USB_ADAP_TYPE;
 
 	mutex_lock(&battmgr->lock);
 	ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET, prop, 0);
@@ -1621,6 +1628,7 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			battmgr->usb.current_limit = le32_to_cpu(resp->intval.value);
 			break;
 		case USB_TYPE:
+		case USB_ADAP_TYPE:
 			battmgr->usb.usb_type = le32_to_cpu(resp->intval.value);
 			break;
 		default:
