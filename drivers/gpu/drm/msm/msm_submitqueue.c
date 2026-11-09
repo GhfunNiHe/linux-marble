@@ -9,7 +9,16 @@
 
 int msm_context_set_sysprof(struct msm_context *ctx, struct msm_gpu *gpu, int sysprof)
 {
+	int ret;
+
 	guard(rwsem_write)(&ctx->ctxlock);
+
+	if (!sysprof && !ctx->sysprof)
+		return 0;
+
+	guard(mutex)(&gpu->lock);
+	if (sysprof && gpu->wedged)
+		return -EIO;
 
 	/*
 	 * Since pm_runtime and sysprof_active are both refcounts, we
@@ -21,7 +30,12 @@ int msm_context_set_sysprof(struct msm_context *ctx, struct msm_gpu *gpu, int sy
 	default:
 		return UERR(EINVAL, gpu->dev, "Invalid sysprof: %d", sysprof);
 	case 2:
-		pm_runtime_get_sync(&gpu->pdev->dev);
+		if (!gpu->sysprof_pm_users) {
+			ret = pm_runtime_resume_and_get(&gpu->pdev->dev);
+			if (ret < 0)
+				return ret;
+		}
+		gpu->sysprof_pm_users++;
 		fallthrough;
 	case 1:
 		refcount_inc(&gpu->sysprof_active);
@@ -33,7 +47,8 @@ int msm_context_set_sysprof(struct msm_context *ctx, struct msm_gpu *gpu, int sy
 	/* unwind old value: */
 	switch (ctx->sysprof) {
 	case 2:
-		pm_runtime_put_autosuspend(&gpu->pdev->dev);
+		if (!--gpu->sysprof_pm_users)
+			pm_runtime_put_autosuspend(&gpu->pdev->dev);
 		fallthrough;
 	case 1:
 		refcount_dec(&gpu->sysprof_active);
@@ -43,7 +58,7 @@ int msm_context_set_sysprof(struct msm_context *ctx, struct msm_gpu *gpu, int sy
 	}
 
 	/* Some gpu families require additional setup for sysprof */
-	if (gpu->funcs->sysprof_setup)
+	if (!gpu->wedged && gpu->funcs->sysprof_setup)
 		gpu->funcs->sysprof_setup(gpu, false);
 
 	ctx->sysprof = sysprof;

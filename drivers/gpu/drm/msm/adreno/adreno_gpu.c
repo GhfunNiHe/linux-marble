@@ -399,11 +399,30 @@ int adreno_get_param(struct msm_gpu *gpu, struct msm_context *ctx,
 		return 0;
 	case MSM_PARAM_TIMESTAMP:
 		if (adreno_gpu->funcs->get_timestamp) {
-			pm_runtime_get_sync(&gpu->pdev->dev);
-			*value = adreno_gpu->funcs->get_timestamp(gpu);
+			int ret;
+
+			/* Serialize the PM vote and register read with recovery. */
+			ret = mutex_lock_interruptible(&gpu->lock);
+			if (ret)
+				return ret;
+
+			if (gpu->wedged) {
+				ret = -EIO;
+				goto unlock_timestamp;
+			}
+
+			ret = pm_runtime_resume_and_get(&gpu->pdev->dev);
+			if (ret < 0)
+				goto unlock_timestamp;
+
+			ret = msm_gpu_hw_init(gpu);
+			if (!ret)
+				*value = adreno_gpu->funcs->get_timestamp(gpu);
 			pm_runtime_put_autosuspend(&gpu->pdev->dev);
 
-			return 0;
+unlock_timestamp:
+			mutex_unlock(&gpu->lock);
+			return ret;
 		}
 		return -EINVAL;
 	case MSM_PARAM_PRIORITIES:

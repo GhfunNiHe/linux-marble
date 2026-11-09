@@ -180,6 +180,11 @@ sel_worker(struct work_struct *w)
 	/* Reprogram SEL regs on highest priority rb: */
 	struct msm_ringbuffer *ring = stream->gpu->rb[0];
 
+	/* A pending selector must not hold a PM vote across a GPU reset. */
+	guard(mutex)(&gpu->lock);
+	if (gpu->wedged)
+		return;
+
 	/*
 	 * If in the process of resuming, wait for that.  Otherwise sel_worker
 	 * which is enqueued in the resume path can be scheduled before the
@@ -195,16 +200,12 @@ sel_worker(struct work_struct *w)
 	 * suspended, just bail.  It will be scheduled again after
 	 * the GPU is resumed.
 	 */
-	if (!pm_runtime_get_if_active(&gpu->pdev->dev))
+	if (pm_runtime_get_if_active(&gpu->pdev->dev) <= 0)
 		return;
 
-	scoped_guard (mutex, &gpu->lock) {
-		guard(mutex)(&gpu->perfcntr_lock);
-
-		if (stream == gpu->perfcntrs->stream) {
-			msm_gpu_hw_init(gpu);
+	scoped_guard (mutex, &gpu->perfcntr_lock) {
+		if (stream == gpu->perfcntrs->stream && !msm_gpu_hw_init(gpu))
 			gpu->funcs->perfcntr_configure(gpu, ring, stream);
-		}
 	}
 
 	pm_runtime_put_autosuspend(&gpu->pdev->dev);
@@ -245,6 +246,9 @@ sample_worker(struct kthread_work *work)
 		container_of(work, typeof(*stream), sample_work);
 	struct msm_gpu *gpu = stream->gpu;
 	struct msm_rbmemptrs *memptrs = gpu->rb[0]->memptrs;
+
+	if (READ_ONCE(gpu->wedged))
+		return;
 
 	if (memptrs->perfcntr_fence != stream->sel_fence)
 		return;
@@ -309,6 +313,9 @@ sample_timer(struct hrtimer *hrtimer)
 {
 	struct msm_perfcntr_stream *stream =
 		container_of(hrtimer, typeof(*stream), sample_timer);
+
+	if (READ_ONCE(stream->gpu->wedged))
+		return HRTIMER_NORESTART;
 
 	kthread_queue_work(stream->gpu->worker, &stream->sample_work);
 
