@@ -21,6 +21,21 @@ struct ucsi_altmode;
 struct ucsi_connector;
 struct dentry;
 
+/*
+ * UCSI_SWAP_TIMEOUT_MS - Timeout for role swap requests
+ *
+ * 5 seconds is close to the time it takes for CapsCounter to reach 0, so even
+ * if the PPM does not generate Connector Change events before that with
+ * partners that do not support USB Power Delivery, this should still work.
+ */
+#define UCSI_SWAP_TIMEOUT_MS	5000
+
+void ucsi_mipps_port_add(struct ucsi_connector *con);
+void ucsi_mipps_port_del(struct ucsi_connector *con);
+void ucsi_mipps_port_changed(struct ucsi_connector *con, bool new_connection);
+void ucsi_mipps_role_lock(struct ucsi_connector *con);
+void ucsi_mipps_role_unlock(struct ucsi_connector *con);
+
 /* UCSI offsets (Bytes) */
 #define UCSI_VERSION			0
 #define UCSI_CCI			4
