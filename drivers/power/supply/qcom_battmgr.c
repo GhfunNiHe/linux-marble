@@ -4,19 +4,29 @@
  * Copyright (c) 2022, Linaro Ltd
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
+#include <crypto/sha2.h>
+#include <crypto/utils.h>
 #include <linux/auxiliary_bus.h>
+#include <linux/delay.h>
 #include <linux/devm-helpers.h>
+#include <linux/hex.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
+#include <linux/pid.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
+#include <linux/random.h>
 #include <linux/soc/qcom/pdr.h>
 #include <linux/soc/qcom/pmic_glink.h>
 #include <linux/math.h>
+#include <linux/unaligned.h>
 #include <linux/units.h>
+#include <linux/usb/qcom_mipps.h>
+
+#include "qcom_battmgr_mipps_keys.h"
 
 #define BATTMGR_CHEMISTRY_LEN	4
 #define BATTMGR_STRING_LEN	128
@@ -104,7 +114,62 @@ enum qcom_battmgr_variant {
 #define BATTMGR_XM_PROPERTY_GET		0x50
 #define BATTMGR_XM_PROPERTY_SET		0x51
 
-#define XM_PROP_AUTHENTIC		3
+#define XIAOMI_SVID			0x2717
+#define MIPPS_CHALLENGE_SIZE		16
+
+/* Wire IDs observed on the marble ADSP, distinct from the Android kernel enum. */
+#define XM_VERIFY_DIGEST		0x01
+#define XM_FG_AUTHENTIC			0x03
+#define XM_VERIFY_PROCESS		0x09
+#define XM_VDM_CHARGER_VERSION		0x0a
+#define XM_ADAPTER_ID			0x13
+#define XM_ADAPTER_SVID			0x14
+#define XM_PD_VERIFIED			0x15
+#define XM_PDO2				0x16
+#define XM_UVDM_STATE			0x17
+#define XM_PUMP_MAIN_IBUS		0x1a
+#define XM_PUMP_SLAVE_IBUS		0x1b
+#define XM_PUMP_VBUS			0x1d
+
+struct qcom_battmgr_xm_vdm {
+	struct pmic_glink_hdr hdr;
+	__le32 property;
+	__le32 data[4];
+};
+
+struct qcom_battmgr_xm_digest {
+	struct pmic_glink_hdr hdr;
+	__le32 property;
+	u8 digest[32];
+	u8 slave;
+	u8 reserved[3];
+};
+
+enum qcom_battmgr_fg_phase {
+	FG_IDLE,
+	FG_SELECTED,
+	FG_CHALLENGE_SENT,
+	FG_RESPONSE_READ,
+};
+
+/* The verifier writes the verdict after comparing the response to its own HMAC. */
+struct qcom_battmgr_fg_session {
+	pid_t tgid;
+	u64 start_time;
+	ktime_t deadline;
+	int generation;
+	enum qcom_battmgr_fg_phase phase;
+	u8 challenge[32];
+};
+
+struct qcom_battmgr_xm_xfer {
+	struct completion ack;
+	u32 opcode;
+	u32 property;
+	void *data;
+	size_t size;
+	int status;
+};
 
 /* Firmware value for "time to full/empty unknown" */
 #define BATT_TIME_UNKNOWN		0xffff
@@ -350,14 +415,23 @@ struct qcom_battmgr {
 	struct work_struct enable_work;
 	struct power_supply_battery_info *bat_info;
 
-	/*
-	 * Xiaomi ADSP firmware limits charging to 5 V until the HLOS reports
-	 * the battery as authentic (XM_PROP_AUTHENTIC), which the stock
-	 * batterysecret daemon does on every plug-in.
-	 */
-	struct work_struct xm_auth_work;
-	bool xm_auth;
-	bool xm_authenticated;
+	/* The rpmsg callback can run concurrently with a request timing out. */
+	spinlock_t xm_lock;
+	struct qcom_battmgr_xm_xfer *xm_xfer;
+	struct qcom_battmgr_fg_session fg;
+	atomic_t fg_generation;
+
+	struct delayed_work mipps_work;
+	struct notifier_block mipps_nb;
+	atomic_t mipps_epoch;
+	/* Only the MiPPS worker updates its connection and retry budget. */
+	u64 mipps_attachment;
+	int mipps_service;
+	int mipps_attempts;
+	unsigned long mipps_settle_until;
+	bool mipps_enabled;
+	bool mipps_tried_swap;
+	bool mipps_kept_host;
 
 	/*
 	 * @lock is used to prevent concurrent power supply requests to the
@@ -1256,6 +1330,8 @@ static const struct power_supply_desc sm8350_wls_psy_desc = {
 	.get_property = qcom_battmgr_wls_get_property,
 };
 
+static void mipps_queue(struct qcom_battmgr *bm, unsigned long delay);
+
 static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
 				      const struct qcom_battmgr_message *msg,
 				      int len)
@@ -1280,14 +1356,14 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
 		power_supply_changed(battmgr->bat_psy);
 		break;
 	case NOTIF_USB_PROPERTY:
+		mipps_queue(battmgr, msecs_to_jiffies(250));
 		power_supply_changed(battmgr->usb_psy);
 		break;
 	case NOTIF_WLS_PROPERTY:
 		power_supply_changed(battmgr->wls_psy);
 		break;
 	case NOTIF_XM_STATUS:
-		if (battmgr->xm_auth && !battmgr->xm_authenticated)
-			schedule_work(&battmgr->xm_auth_work);
+		/* Adapter UVDM state is queried by the authentication client. */
 		break;
 	default:
 		dev_err(battmgr->dev, "unknown notification: %#x\n", notification);
@@ -1518,6 +1594,8 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			battmgr->status.health = le32_to_cpu(resp->intval.value);
 			break;
 		case BATT_PRESENT:
+			if (battmgr->info.present && !resp->intval.value)
+				atomic_inc(&battmgr->fg_generation);
 			battmgr->info.present = le32_to_cpu(resp->intval.value);
 			break;
 		case BATT_CHG_TYPE:
@@ -1605,12 +1683,9 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 
 		switch (property) {
 		case USB_ONLINE:
-			val = le32_to_cpu(resp->intval.value);
-			if (val && !battmgr->usb.online && battmgr->xm_auth)
-				schedule_work(&battmgr->xm_auth_work);
-			else if (!val)
-				WRITE_ONCE(battmgr->xm_authenticated, false);
-			battmgr->usb.online = val;
+			if (battmgr->usb.online && !resp->intval.value)
+				atomic_inc(&battmgr->fg_generation);
+			battmgr->usb.online = le32_to_cpu(resp->intval.value);
 			break;
 		case USB_VOLT_NOW:
 			battmgr->usb.voltage_now = le32_to_cpu(resp->intval.value);
@@ -1674,20 +1749,6 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 	case BATTMGR_CHG_CTRL_LIMIT_EN:
 		battmgr->error = 0;
 		break;
-	case BATTMGR_XM_PROPERTY_SET:
-		if (payload_len != sizeof(resp->intval)) {
-			battmgr->error = -ENODATA;
-			break;
-		}
-		battmgr->error = le32_to_cpu(resp->intval.result);
-		break;
-	case BATTMGR_XM_PROPERTY_GET:
-		/*
-		 * Never requested by us: the Xiaomi firmware pushes its charger
-		 * debug log (~every 10 s) with this opcode. It is not a reply,
-		 * so it must not complete a request that is in flight.
-		 */
-		return;
 	default:
 		dev_warn(battmgr->dev, "unknown message %#x\n", opcode);
 		break;
@@ -1697,45 +1758,807 @@ out_complete:
 	complete(&battmgr->ack);
 }
 
+/* Caller holds the shared battery-manager mutex; firmware handles one RPC at a time. */
+static int qcom_battmgr_xm_request(struct qcom_battmgr *battmgr, u32 opcode, u32 prop,
+				   void *data, size_t size)
+{
+	union {
+		struct pmic_glink_hdr hdr;
+		struct qcom_battmgr_property_request scalar;
+		struct qcom_battmgr_xm_vdm vdm;
+		struct qcom_battmgr_xm_digest fg;
+	} req;
+	struct qcom_battmgr_xm_xfer xfer = {
+		.opcode = opcode, .property = prop, .data = data, .size = size,
+	};
+	unsigned long flags;
+	size_t len;
+	void *payload;
+	int ret;
+
+	lockdep_assert_held(&battmgr->lock);
+	memset(&req, 0, sizeof(req));
+	req.hdr.owner = cpu_to_le32(PMIC_GLINK_OWNER_BATTMGR);
+	req.hdr.type = cpu_to_le32(PMIC_GLINK_REQ_RESP);
+	req.hdr.opcode = cpu_to_le32(opcode);
+	switch (size) {
+	case sizeof(req.scalar.value):
+		req.scalar.property = cpu_to_le32(prop);
+		payload = &req.scalar.value;
+		len = sizeof(req.scalar);
+		break;
+	case sizeof(req.vdm.data):
+		req.vdm.property = cpu_to_le32(prop);
+		payload = req.vdm.data;
+		len = sizeof(req.vdm);
+		break;
+	case sizeof(req.fg.digest):
+		req.fg.property = cpu_to_le32(prop);
+		payload = req.fg.digest;
+		len = sizeof(req.fg);
+		break;
+	default:
+		return -EINVAL;
+	}
+	if (opcode == BATTMGR_XM_PROPERTY_SET)
+		memcpy(payload, data, size);
+
+	init_completion(&xfer.ack);
+	spin_lock_irqsave(&battmgr->xm_lock, flags);
+	if (!READ_ONCE(battmgr->service_up)) {
+		spin_unlock_irqrestore(&battmgr->xm_lock, flags);
+		return -EAGAIN;
+	}
+	battmgr->xm_xfer = &xfer;
+	spin_unlock_irqrestore(&battmgr->xm_lock, flags);
+
+	ret = pmic_glink_send(battmgr->client, &req, len);
+	if (!ret && !wait_for_completion_timeout(&xfer.ack, HZ))
+		ret = -ETIMEDOUT;
+
+	spin_lock_irqsave(&battmgr->xm_lock, flags);
+	battmgr->xm_xfer = NULL;
+	if (!ret)
+		ret = xfer.status;
+	spin_unlock_irqrestore(&battmgr->xm_lock, flags);
+	return ret;
+}
+
+/* 0x50 also carries unsolicited charger logs. Only acknowledge the outstanding RPC. */
+static void qcom_battmgr_xm_response(struct qcom_battmgr *battmgr,
+				     const struct qcom_battmgr_message *msg, size_t len)
+{
+	const struct qcom_battmgr_xm_vdm *vdm = (const void *)msg;
+	const struct qcom_battmgr_xm_digest *fg = (const void *)msg;
+	struct qcom_battmgr_xm_xfer *xfer;
+	size_t payload = len - sizeof(msg->hdr);
+	unsigned long flags;
+
+	if (le32_to_cpu(msg->hdr.type) != PMIC_GLINK_REQ_RESP ||
+	    payload < sizeof(msg->intval.property))
+		return;
+
+	spin_lock_irqsave(&battmgr->xm_lock, flags);
+	xfer = battmgr->xm_xfer;
+	if (!xfer || xfer->opcode != le32_to_cpu(msg->hdr.opcode) ||
+	    xfer->property != le32_to_cpu(msg->intval.property))
+		goto out;
+
+	if (xfer->size == sizeof(fg->digest) && len == sizeof(*fg) && !fg->slave) {
+		if (xfer->opcode == BATTMGR_XM_PROPERTY_GET)
+			memcpy(xfer->data, fg->digest, sizeof(fg->digest));
+	} else if (xfer->size == sizeof(vdm->data) && len == sizeof(*vdm)) {
+		if (xfer->opcode == BATTMGR_XM_PROPERTY_GET)
+			memcpy(xfer->data, vdm->data, sizeof(vdm->data));
+	} else if (payload == sizeof(msg->intval)) {
+		if (msg->intval.result)
+			xfer->status = -EREMOTEIO;
+		else if (xfer->size != sizeof(msg->intval.value) &&
+			 xfer->opcode == BATTMGR_XM_PROPERTY_GET)
+			xfer->status = -ENODATA;
+		else if (xfer->opcode == BATTMGR_XM_PROPERTY_GET)
+			memcpy(xfer->data, &msg->intval.value, sizeof(msg->intval.value));
+	} else {
+		goto out;
+	}
+	battmgr->xm_xfer = NULL;
+	complete(&xfer->ack);
+out:
+	spin_unlock_irqrestore(&battmgr->xm_lock, flags);
+}
+
+static int qcom_battmgr_xm_read(struct qcom_battmgr *battmgr, u32 prop, u32 *value)
+{
+	__le32 data = 0;
+	int ret;
+
+	ret = qcom_battmgr_xm_request(battmgr, BATTMGR_XM_PROPERTY_GET, prop, &data, sizeof(data));
+	if (!ret)
+		*value = le32_to_cpu(data);
+	return ret;
+}
+
+/* Marble's firmware maps VDM commands 1..8 to consecutive properties 0x0a..0x11. */
+static u32 qcom_battmgr_vdm_property(u32 command)
+{
+	return XM_VDM_CHARGER_VERSION + command - 1;
+}
+
+/* The Type-C partner and the ADSP may restart independently. */
+static bool mipps_same_service(struct qcom_battmgr *bm)
+{
+	return READ_ONCE(bm->service_up) &&
+	       bm->mipps_service == atomic_read(&bm->mipps_epoch);
+}
+
+static int mipps_port(struct qcom_battmgr *bm, struct qcom_mipps_port *port)
+{
+	int ret;
+
+	if (!mipps_same_service(bm))
+		return -ENOTCONN;
+	ret = qcom_mipps_port_get(bm->dev->parent, port);
+	if (ret)
+		return ret;
+	return port->attachment == bm->mipps_attachment ? 0 : -ESTALE;
+}
+
+struct mipps_rpc {
+	struct qcom_battmgr *bm;
+	u32 opcode;
+	u32 prop;
+	void *data;
+	size_t size;
+};
+
+static int mipps_rpc_send(void *arg)
+{
+	struct mipps_rpc *rpc = arg;
+	struct qcom_battmgr *bm = rpc->bm;
+
+	guard(mutex)(&bm->lock);
+	if (!mipps_same_service(bm))
+		return -ENOTCONN;
+	return qcom_battmgr_xm_request(bm, rpc->opcode, rpc->prop, rpc->data, rpc->size);
+}
+
+static int mipps_transfer(struct qcom_battmgr *bm, u32 opcode, u32 prop,
+			  void *data, size_t size, bool positive)
+{
+	struct mipps_rpc rpc = { bm, opcode, prop, data, size };
+	struct qcom_mipps_port port;
+	int ret;
+
+	/* Allow the two cleanup writes while removal drains the worker. */
+	if (!READ_ONCE(bm->mipps_enabled) &&
+	    (opcode != BATTMGR_XM_PROPERTY_SET ||
+	     (prop != XM_VERIFY_PROCESS && prop != XM_PD_VERIFIED) ||
+	     size != sizeof(__le32) || *(__le32 *)data))
+		return -ESHUTDOWN;
+
+	/* Serialize positive verdicts with observed Type-C connection changes. */
+	if (positive)
+		return qcom_mipps_port_run(bm->dev->parent, bm->mipps_attachment,
+					   mipps_rpc_send, &rpc);
+	ret = mipps_port(bm, &port);
+	return ret ?: mipps_rpc_send(&rpc);
+}
+
+static int mipps_read(struct qcom_battmgr *bm, u32 prop, u32 *v)
+{
+	__le32 data = 0;
+	int ret;
+
+	ret = mipps_transfer(bm, BATTMGR_XM_PROPERTY_GET, prop, &data, sizeof(data), false);
+	if (!ret)
+		*v = le32_to_cpu(data);
+	return ret;
+}
+
+static int mipps_write(struct qcom_battmgr *bm, u32 prop, bool value)
+{
+	__le32 data = cpu_to_le32(value);
+
+	return mipps_transfer(bm, BATTMGR_XM_PROPERTY_SET, prop, &data, sizeof(data),
+			      prop == XM_PD_VERIFIED && value);
+}
+
+static int mipps_vdm(struct qcom_battmgr *bm, unsigned int cmd, const u8 *bytes, bool verdict)
+{
+	__le32 words[4] = { cpu_to_le32(verdict) };
+	bool result = cmd == 7 || cmd == 6;
+	unsigned long deadline;
+	unsigned int i, polls;
+	u32 state, value;
+	int ret;
+
+	if (bytes)
+		for (i = 0; i < ARRAY_SIZE(words); i++)
+			words[i] = cpu_to_le32(get_unaligned_be32(bytes + 4 * i));
+
+	ret = mipps_transfer(bm, BATTMGR_XM_PROPERTY_SET, qcom_battmgr_vdm_property(cmd),
+			     words, bytes ? sizeof(words) : sizeof(words[0]), result && verdict);
+	if (ret)
+		return ret;
+
+	/* After a data-role swap the adapter may still be discovering its SVID. */
+	polls = bytes || cmd == 1 ? 500 : 5;
+	deadline = jiffies + 5 * HZ;
+	for (i = 0; i < polls; i++) {
+		ret = mipps_read(bm, XM_UVDM_STATE, &state);
+		if (ret)
+			return ret;
+		if (state == cmd) {
+			if (cmd > 3)
+				return 0;
+			ret = mipps_read(bm, qcom_battmgr_vdm_property(cmd), &value);
+			if (!ret && cmd == 1 && (!value || value == U32_MAX))
+				return -ENODATA;
+			return ret;
+		}
+		if (time_after_eq(jiffies, deadline))
+			break;
+		usleep_range(10000, 11000);
+	}
+	/* Stock marble continues after a submitted verdict even if state lags. */
+	if (!result)
+		dev_info(bm->dev, "MiPPS VDM %u timed out in firmware state %u\n",
+			 cmd, state);
+	return result ? 0 : -ETIMEDOUT;
+}
+
+static bool mipps_digest_matches(const struct hmac_sha256_key *key,
+				 u8 *message, const u8 *response, u32 id)
+{
+	u8 digest[SHA256_DIGEST_SIZE];
+	bool matched;
+
+	put_unaligned_be32(id, message + MIPPS_CHALLENGE_SIZE);
+	hmac_sha256(key, message, MIPPS_CHALLENGE_SIZE + sizeof(id), digest);
+	matched = !crypto_memneq(response, digest, MIPPS_CHALLENGE_SIZE);
+	memzero_explicit(digest, sizeof(digest));
+	return matched;
+}
+
+static int mipps_match_adapter(struct qcom_battmgr *bm, const struct mipps_key *key,
+			       u8 *message, const u8 *response, u32 *adapter_id)
+{
+	struct hmac_sha256_key prepared;
+	struct qcom_mipps_port port;
+	u32 id;
+	int ret;
+
+	ret = mipps_read(bm, XM_ADAPTER_ID, &id);
+	if (ret)
+		return ret;
+	hmac_sha256_preparekey(&prepared, key->key, sizeof(key->key));
+	if (id && id != U32_MAX && mipps_digest_matches(&prepared, message, response, id))
+		goto matched;
+
+	/*
+	 * Firmware may omit the public product ID or retain the previous one.
+	 * As on piano, match the current challenge against the 16-bit product
+	 * space. Only a full response match can identify this attachment.
+	 */
+	for (id = 0; id <= U16_MAX; id++) {
+		if (!(id & 0xff)) {
+			if (!READ_ONCE(bm->mipps_enabled)) {
+				ret = -ESHUTDOWN;
+				goto out;
+			}
+			ret = mipps_port(bm, &port);
+			if (ret)
+				goto out;
+			cond_resched();
+		}
+		if (mipps_digest_matches(&prepared, message, response, id))
+			goto matched;
+	}
+	ret = -EKEYREJECTED;
+	goto out;
+matched:
+	*adapter_id = id;
+	ret = 0;
+out:
+	memzero_explicit(&prepared, sizeof(prepared));
+	return ret;
+}
+
+static int mipps_verify(struct qcom_battmgr *bm, u32 *adapter_id)
+{
+	const struct mipps_key *key = &mipps_keys[get_random_u32_below(ARRAY_SIZE(mipps_keys))];
+	u8 message[MIPPS_CHALLENGE_SIZE + sizeof(u32)], response[MIPPS_CHALLENGE_SIZE];
+	__le32 words[4];
+	bool matched;
+	u32 svid;
+	int i, ret;
+
+	get_random_bytes(message, sizeof(response));
+	ret = mipps_vdm(bm, 4, key->seed, false);
+	if (ret)
+		goto out;
+	ret = mipps_vdm(bm, 5, message, false);
+	if (ret)
+		goto out;
+	ret = mipps_transfer(bm, BATTMGR_XM_PROPERTY_GET, qcom_battmgr_vdm_property(5),
+			     words, sizeof(words), false);
+	if (ret)
+		goto out;
+	for (i = 0; i < ARRAY_SIZE(words); i++)
+		put_unaligned_be32(le32_to_cpu(words[i]), response + 4 * i);
+
+	ret = mipps_read(bm, XM_ADAPTER_SVID, &svid);
+	if (ret)
+		goto out;
+	if (svid && svid != XIAOMI_SVID) {
+		ret = -ENODEV;
+		goto out;
+	}
+	ret = mipps_match_adapter(bm, key, message, response, adapter_id);
+	if (ret && ret != -EKEYREJECTED)
+		goto out;
+	matched = !ret;
+	ret = mipps_vdm(bm, 7, NULL, matched);
+	if (!ret)
+		ret = mipps_vdm(bm, 6, NULL, matched);
+	if (!ret && !matched)
+		ret = -EKEYREJECTED;
+out:
+	memzero_explicit(message, sizeof(message));
+	memzero_explicit(response, sizeof(response));
+	return ret;
+}
+
+static int mipps_usb(struct qcom_battmgr *bm, enum power_supply_property psp, int *value)
+{
+	union power_supply_propval val;
+	int ret;
+
+	ret = power_supply_get_property(bm->usb_psy, psp, &val);
+	if (!ret)
+		*value = val.intval;
+	return ret;
+}
+
+static int mipps_candidate(struct qcom_battmgr *bm)
+{
+	struct qcom_mipps_port port;
+	u32 svid, pdo;
+	int ret, online;
+
+	ret = mipps_port(bm, &port);
+	if (ret)
+		return ret;
+	if (port.usb_data)
+		return -EBUSY;
+	ret = mipps_read(bm, XM_ADAPTER_SVID, &svid);
+	if (ret)
+		return ret;
+	if (svid && svid != XIAOMI_SVID)
+		return -EOPNOTSUPP;
+	ret = mipps_usb(bm, POWER_SUPPLY_PROP_ONLINE, &online);
+	if (ret || !online)
+		return ret ?: -EAGAIN;
+	/* A second source PDO qualifies a charge-only PD port for discovery. */
+	ret = mipps_read(bm, XM_PDO2, &pdo);
+	if (ret)
+		return ret;
+	return pdo && pdo != U32_MAX ? 0 : -EAGAIN;
+}
+
+static int mipps_authenticate(struct qcom_battmgr *bm, u32 *adapter_id)
+{
+	struct qcom_mipps_port port;
+	bool swapped = false, discovered = false;
+	unsigned long deadline;
+	int cmd, ret, clear, online;
+	u32 verified;
+
+	ret = mipps_write(bm, XM_VERIFY_PROCESS, true);
+	if (ret)
+		goto finish;
+	ret = mipps_candidate(bm);
+	if (ret)
+		goto finish;
+	ret = mipps_port(bm, &port);
+	if (ret)
+		goto finish;
+	if (!port.host && bm->mipps_tried_swap) {
+		ret = -EALREADY;
+		goto finish;
+	}
+	ret = qcom_mipps_port_host(bm->dev->parent, bm->mipps_attachment, &swapped);
+	bm->mipps_tried_swap |= swapped;
+	if (ret) {
+		dev_info(bm->dev, "MiPPS could not enter USB host data role (%d)\n", ret);
+		goto finish;
+	}
+	for (cmd = 1; cmd <= 3; cmd++) {
+		ret = mipps_vdm(bm, cmd, NULL, false);
+		/* Version is an idempotent query. The first request can precede
+		 * the charger's entry into vendor messaging after the role swap.
+		 */
+		if (cmd == 1 && ret == -ETIMEDOUT && swapped)
+			ret = mipps_vdm(bm, cmd, NULL, false);
+		if (ret)
+			goto finish;
+		discovered = true;
+	}
+	ret = mipps_verify(bm, adapter_id);
+	if (ret)
+		goto finish;
+	deadline = jiffies + 5 * HZ;
+	do {
+		ret = mipps_port(bm, &port);
+		if (ret)
+			goto finish;
+		ret = mipps_usb(bm, POWER_SUPPLY_PROP_ONLINE, &online);
+		if (ret || online)
+			break;
+		msleep(100);
+	} while (time_before(jiffies, deadline));
+	if (!ret && !online)
+		ret = -ETIMEDOUT;
+finish:
+	/* Stock marble ends verification mode before reporting the verdict. */
+	clear = mipps_write(bm, XM_VERIFY_PROCESS, false);
+	ret = ret ?: clear;
+	if (!ret)
+		ret = mipps_write(bm, XM_PD_VERIFIED, true);
+	if (!ret) {
+		ret = mipps_read(bm, XM_PD_VERIFIED, &verified);
+		if (!ret && verified != 1)
+			ret = -EIO;
+	}
+	if (!ret) {
+		bm->mipps_kept_host = swapped;
+	} else {
+		if (discovered)
+			mipps_write(bm, XM_PD_VERIFIED, false);
+		if (swapped) {
+			clear = qcom_mipps_port_restore(bm->dev->parent, bm->mipps_attachment);
+			if (clear && clear != -ENOTCONN && clear != -ESTALE)
+				dev_warn(bm->dev, "MiPPS could not restore USB device role (%d)\n",
+					 clear);
+		}
+	}
+	return ret;
+}
+
+static void mipps_queue(struct qcom_battmgr *bm, unsigned long delay)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&bm->xm_lock, flags);
+	if (bm->mipps_enabled)
+		queue_delayed_work(system_freezable_wq, &bm->mipps_work, delay);
+	spin_unlock_irqrestore(&bm->xm_lock, flags);
+}
+
+static void qcom_battmgr_mipps_work(struct work_struct *work)
+{
+	struct qcom_battmgr *bm = container_of(to_delayed_work(work), struct qcom_battmgr,
+					       mipps_work);
+	struct qcom_mipps_port port;
+	u32 adapter_id;
+	int ret, epoch = atomic_read(&bm->mipps_epoch);
+
+	if (!READ_ONCE(bm->service_up) || qcom_mipps_port_get(bm->dev->parent, &port))
+		return;
+	if (port.attachment != bm->mipps_attachment || epoch != bm->mipps_service) {
+		bm->mipps_attachment = port.attachment;
+		bm->mipps_service = epoch;
+		bm->mipps_attempts = 0;
+		bm->mipps_tried_swap = false;
+		bm->mipps_kept_host = false;
+		bm->mipps_settle_until = jiffies + 12 * HZ;
+	}
+	if (bm->mipps_attempts >= 2)
+		return;
+	ret = mipps_candidate(bm);
+	if (ret) {
+		if (ret == -EAGAIN && time_before(jiffies, bm->mipps_settle_until))
+			mipps_queue(bm, msecs_to_jiffies(500));
+		return;
+	}
+	bm->mipps_attempts++;
+	ret = mipps_authenticate(bm, &adapter_id);
+	if (!ret) {
+		bm->mipps_attempts = 2;
+		dev_info(bm->dev, "MiPPS adapter %08x authenticated\n", adapter_id);
+		power_supply_changed(bm->usb_psy);
+	} else {
+		dev_info(bm->dev, "MiPPS adapter authentication failed (%d)\n", ret);
+		if (ret == -EKEYREJECTED || ret == -EBUSY || bm->mipps_tried_swap)
+			bm->mipps_attempts = 2;
+		else if (bm->mipps_attempts < 2)
+			mipps_queue(bm, HZ);
+	}
+}
+
+static int qcom_battmgr_mipps_notify(struct notifier_block *nb, unsigned long event, void *data)
+{
+	struct qcom_battmgr *bm = container_of(nb, struct qcom_battmgr, mipps_nb);
+
+	if (data == bm->dev->parent)
+		mipps_queue(bm, msecs_to_jiffies(250));
+	return NOTIFY_OK;
+}
+
+static void qcom_battmgr_mipps_stop(void *data)
+{
+	struct qcom_battmgr *bm = data;
+	unsigned long flags;
+
+	spin_lock_irqsave(&bm->xm_lock, flags);
+	WRITE_ONCE(bm->mipps_enabled, false);
+	spin_unlock_irqrestore(&bm->xm_lock, flags);
+	qcom_mipps_unregister_notifier(&bm->mipps_nb);
+	cancel_delayed_work_sync(&bm->mipps_work);
+	if (bm->mipps_kept_host && mipps_same_service(bm))
+		qcom_mipps_port_restore(bm->dev->parent, bm->mipps_attachment);
+}
+
+static ssize_t request_vdm_cmd_show(struct device *dev, struct device_attribute *attr,
+				    char *buf)
+{
+	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
+	__le32 response[4] = {};
+	u32 state, value;
+	int ret;
+
+	guard(mutex)(&battmgr->lock);
+	ret = qcom_battmgr_xm_read(battmgr, XM_UVDM_STATE, &state);
+	if (ret)
+		return ret;
+
+	switch (state) {
+	case 1: /* charger version */
+	case 2: /* charger voltage */
+	case 3: /* charger temperature */
+		ret = qcom_battmgr_xm_read(battmgr, qcom_battmgr_vdm_property(state), &value);
+		if (ret)
+			return ret;
+		return sysfs_emit(buf, "%u,%u\n", state, value);
+	case 5: /* adapter's response to the challenge */
+		ret = qcom_battmgr_xm_request(battmgr, BATTMGR_XM_PROPERTY_GET,
+					      qcom_battmgr_vdm_property(state),
+					      response, sizeof(response));
+		if (ret)
+			return ret;
+		return sysfs_emit(buf, "%u,%08x%08x%08x%08x\n", state,
+				  le32_to_cpu(response[0]), le32_to_cpu(response[1]),
+				  le32_to_cpu(response[2]), le32_to_cpu(response[3]));
+	default:
+		return sysfs_emit(buf, "%u,Null\n", state);
+	}
+}
+
+static DEVICE_ATTR_RO(request_vdm_cmd);
+
+struct qcom_battmgr_xm_attr {
+	struct device_attribute attr;
+	u32 property;
+	bool hex;
+};
+
+static ssize_t qcom_battmgr_xm_show(struct device *dev, struct device_attribute *attr,
+				    char *buf)
+{
+	struct qcom_battmgr_xm_attr *xm = container_of(attr, struct qcom_battmgr_xm_attr, attr);
+	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
+	u32 value;
+	int ret;
+
+	guard(mutex)(&battmgr->lock);
+	ret = qcom_battmgr_xm_read(battmgr, xm->property, &value);
+	if (ret)
+		return ret;
+	return sysfs_emit(buf, xm->hex ? "%08x\n" : "%u\n", value);
+}
+
+#define XM_RO(_name, _property, _hex)				\
+	static struct qcom_battmgr_xm_attr xm_##_name = {			\
+		.attr = __ATTR(_name, 0444, qcom_battmgr_xm_show, NULL),	\
+		.property = _property, .hex = _hex,			\
+	}
+
+XM_RO(verify_process, XM_VERIFY_PROCESS, false);
+/* Preserve the spelling of the original sysfs ABI. */
+XM_RO(pd_verifed, XM_PD_VERIFIED, false);
+XM_RO(adapter_id, XM_ADAPTER_ID, true);
+XM_RO(adapter_svid, XM_ADAPTER_SVID, false);
+XM_RO(pdo2, XM_PDO2, true);
+XM_RO(pump_main_ibus_ma, XM_PUMP_MAIN_IBUS, false);
+XM_RO(pump_slave_ibus_ma, XM_PUMP_SLAVE_IBUS, false);
+XM_RO(pump_vbus_mv, XM_PUMP_VBUS, false);
+
+static int qcom_battmgr_fg_check(struct qcom_battmgr *battmgr)
+{
+	struct qcom_battmgr_fg_session *fg = &battmgr->fg;
+
+	lockdep_assert_held(&battmgr->lock);
+	if (fg->phase == FG_IDLE)
+		return 0;
+
+	if (fg->generation != atomic_read(&battmgr->fg_generation) ||
+	    !ktime_before(ktime_get_boottime(), fg->deadline)) {
+		fg->phase = FG_IDLE;
+		return 0;
+	}
+
+	if (fg->tgid != task_tgid_nr(current) ||
+	    fg->start_time != current->group_leader->start_boottime)
+		return -EBUSY;
+	return 0;
+}
+
+static ssize_t verify_slave_flag_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "0\n");
+}
+
+static ssize_t verify_slave_flag_store(struct device *dev, struct device_attribute *attr,
+				       const char *buf, size_t count)
+{
+	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
+	struct qcom_battmgr_fg_session *fg = &battmgr->fg;
+	unsigned int selector;
+	int ret;
+
+	if (kstrtouint(buf, 10, &selector))
+		return -EINVAL;
+
+	guard(mutex)(&battmgr->lock);
+	ret = qcom_battmgr_fg_check(battmgr);
+	if (ret)
+		return ret;
+	/* The marble verifier selects the main gauge before writing its challenge. */
+	fg->phase = FG_IDLE;
+	if (selector)
+		return -EOPNOTSUPP;
+
+	fg->tgid = task_tgid_nr(current);
+	fg->start_time = current->group_leader->start_boottime;
+	fg->generation = atomic_read(&battmgr->fg_generation);
+	/* The original verifier waits 1.4 s between its SET and GET. */
+	fg->deadline = ktime_add_ms(ktime_get_boottime(), 10000);
+	fg->phase = FG_SELECTED;
+	return count;
+}
+static DEVICE_ATTR_ADMIN_RW(verify_slave_flag);
+
+static ssize_t verify_digest_store(struct device *dev, struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
+	struct qcom_battmgr_fg_session *fg = &battmgr->fg;
+	size_t len = count;
+	int ret;
+
+	if (len && (buf[len - 1] == '\n' || buf[len - 1] == '\0'))
+		len--;
+	guard(mutex)(&battmgr->lock);
+	ret = qcom_battmgr_fg_check(battmgr);
+	if (ret)
+		return ret;
+	if (fg->phase != FG_SELECTED)
+		return -EPROTO;
+
+	fg->phase = FG_IDLE;
+	if (len != 2 * sizeof(fg->challenge) ||
+	    hex2bin(fg->challenge, buf, sizeof(fg->challenge)))
+		return -EINVAL;
+	ret = qcom_battmgr_xm_request(battmgr, BATTMGR_XM_PROPERTY_SET, XM_VERIFY_DIGEST,
+				      fg->challenge, sizeof(fg->challenge));
+	if (ret)
+		return ret;
+	fg->phase = FG_CHALLENGE_SENT;
+	return count;
+}
+
+static ssize_t verify_digest_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
+	struct qcom_battmgr_fg_session *fg = &battmgr->fg;
+	u8 digest[sizeof(fg->challenge)];
+	int ret;
+
+	guard(mutex)(&battmgr->lock);
+	ret = qcom_battmgr_fg_check(battmgr);
+	if (ret)
+		return ret;
+	if (fg->phase != FG_CHALLENGE_SENT)
+		return -EPROTO;
+	fg->phase = FG_IDLE;
+	ret = qcom_battmgr_xm_request(battmgr, BATTMGR_XM_PROPERTY_GET, XM_VERIFY_DIGEST,
+				      digest, sizeof(digest));
+	if (ret)
+		return ret;
+	if (!memcmp(digest, fg->challenge, sizeof(digest)))
+		return -EBADMSG;
+	fg->phase = FG_RESPONSE_READ;
+	return sysfs_emit(buf, "%*phN\n", (int)sizeof(digest), digest);
+}
+static DEVICE_ATTR_ADMIN_RW(verify_digest);
+
+static ssize_t authentic_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
+	u32 value;
+	int ret;
+
+	guard(mutex)(&battmgr->lock);
+	ret = qcom_battmgr_xm_read(battmgr, XM_FG_AUTHENTIC, &value);
+	if (ret)
+		return ret;
+	if (value > 1)
+		return -EBADMSG;
+	return sysfs_emit(buf, "%u\n", value);
+}
+
+static ssize_t authentic_store(struct device *dev, struct device_attribute *attr,
+			      const char *buf, size_t count)
+{
+	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
+	struct qcom_battmgr_fg_session *fg = &battmgr->fg;
+	u32 result;
+	__le32 value;
+	int ret;
+
+	if (kstrtou32(buf, 10, &result) || result > 1)
+		return -EINVAL;
+	guard(mutex)(&battmgr->lock);
+	ret = qcom_battmgr_fg_check(battmgr);
+	if (ret)
+		return ret;
+	if (fg->phase != FG_RESPONSE_READ)
+		return -EPROTO;
+
+	fg->phase = FG_IDLE;
+	value = cpu_to_le32(result);
+	ret = qcom_battmgr_xm_request(battmgr, BATTMGR_XM_PROPERTY_SET, XM_FG_AUTHENTIC,
+				      &value, sizeof(value));
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_ADMIN_RW(authentic);
+
+static struct attribute *qcom_battmgr_xm_attrs[] = {
+	&dev_attr_verify_slave_flag.attr,
+	&dev_attr_verify_digest.attr,
+	&dev_attr_authentic.attr,
+	&dev_attr_request_vdm_cmd.attr,
+	&xm_verify_process.attr.attr,
+	&xm_pd_verifed.attr.attr,
+	&xm_adapter_id.attr.attr,
+	&xm_adapter_svid.attr.attr,
+	&xm_pdo2.attr.attr,
+	&xm_pump_main_ibus_ma.attr.attr,
+	&xm_pump_slave_ibus_ma.attr.attr,
+	&xm_pump_vbus_mv.attr.attr,
+	NULL,
+};
+
+static const struct attribute_group qcom_battmgr_xm_group = {
+	.name = "xiaomi",
+	.attrs = qcom_battmgr_xm_attrs,
+};
+
 static void qcom_battmgr_callback(const void *data, size_t len, void *priv)
 {
 	const struct pmic_glink_hdr *hdr = data;
 	struct qcom_battmgr *battmgr = priv;
 	unsigned int opcode = le32_to_cpu(hdr->opcode);
 
-	if (opcode == BATTMGR_NOTIFICATION)
+	if (opcode == BATTMGR_XM_PROPERTY_GET || opcode == BATTMGR_XM_PROPERTY_SET)
+		qcom_battmgr_xm_response(battmgr, data, len);
+	else if (opcode == BATTMGR_NOTIFICATION)
 		qcom_battmgr_notification(battmgr, data, len);
 	else if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
 		 battmgr->variant == QCOM_BATTMGR_X1E80100)
 		qcom_battmgr_sc8280xp_callback(battmgr, data, len);
 	else
 		qcom_battmgr_sm8350_callback(battmgr, data, len);
-}
-
-static void qcom_battmgr_xm_auth_worker(struct work_struct *work)
-{
-	struct qcom_battmgr *battmgr = container_of(work, struct qcom_battmgr, xm_auth_work);
-	int ret;
-
-	if (!battmgr->service_up)
-		return;
-
-	mutex_lock(&battmgr->lock);
-	if (battmgr->xm_authenticated) {
-		mutex_unlock(&battmgr->lock);
-		return;
-	}
-
-	ret = qcom_battmgr_request_property(battmgr, BATTMGR_XM_PROPERTY_SET,
-					    XM_PROP_AUTHENTIC, 1);
-	if (!ret)
-		battmgr->xm_authenticated = true;
-	mutex_unlock(&battmgr->lock);
-
-	if (ret)
-		dev_warn(battmgr->dev, "failed to report battery as authentic: %d\n", ret);
-	else
-		dev_dbg(battmgr->dev, "battery reported as authentic\n");
 }
 
 static void qcom_battmgr_enable_worker(struct work_struct *work)
@@ -1754,8 +2577,7 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
 	if (ret)
 		dev_err(battmgr->dev, "failed to request power notifications\n");
 
-	if (battmgr->xm_auth)
-		schedule_work(&battmgr->xm_auth_work);
+	mipps_queue(battmgr, msecs_to_jiffies(250));
 
 	/* Properties returned -EAGAIN until now, make userspace re-read them */
 	power_supply_changed(battmgr->bat_psy);
@@ -1767,10 +2589,21 @@ static void qcom_battmgr_pdr_notify(void *priv, int state)
 	struct qcom_battmgr *battmgr = priv;
 
 	if (state == SERVREG_SERVICE_STATE_UP) {
-		battmgr->service_up = true;
+		WRITE_ONCE(battmgr->service_up, true);
 		schedule_work(&battmgr->enable_work);
 	} else {
-		battmgr->service_up = false;
+		unsigned long flags;
+
+		spin_lock_irqsave(&battmgr->xm_lock, flags);
+		WRITE_ONCE(battmgr->service_up, false);
+		atomic_inc(&battmgr->mipps_epoch);
+		atomic_inc(&battmgr->fg_generation);
+		if (battmgr->xm_xfer) {
+			battmgr->xm_xfer->status = -ENOTCONN;
+			complete(&battmgr->xm_xfer->ack);
+			battmgr->xm_xfer = NULL;
+		}
+		spin_unlock_irqrestore(&battmgr->xm_lock, flags);
 	}
 }
 
@@ -1816,6 +2649,7 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 	psy_cfg_supply.num_supplicants = 1;
 
 	mutex_init(&battmgr->lock);
+	spin_lock_init(&battmgr->xm_lock);
 	init_completion(&battmgr->ack);
 
 	match = of_match_device(qcom_battmgr_of_variants, dev->parent);
@@ -1830,7 +2664,6 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 
 	battmgr->bat_const_curr_id = of_device_is_compatible(dev->parent->of_node,
 							      "qcom,sm8475-pmic-glink");
-	battmgr->xm_auth = of_machine_is_compatible("xiaomi,marble");
 
 	ret = qcom_battmgr_charge_control_thresholds_init(battmgr);
 	if (ret < 0)
@@ -1894,11 +2727,6 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 	if (ret)
 		return ret;
 
-	ret = devm_work_autocancel(dev, &battmgr->xm_auth_work,
-				   qcom_battmgr_xm_auth_worker);
-	if (ret)
-		return ret;
-
 	battmgr->client = devm_pmic_glink_client_alloc(dev, PMIC_GLINK_OWNER_BATTMGR,
 						       qcom_battmgr_callback,
 						       qcom_battmgr_pdr_notify,
@@ -1907,6 +2735,26 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 		return PTR_ERR(battmgr->client);
 
 	pmic_glink_client_register(battmgr->client);
+
+	if (battmgr->bat_const_curr_id && of_machine_is_compatible("xiaomi,marble")) {
+		dev_set_drvdata(dev, battmgr);
+		ret = devm_device_add_group(dev, &qcom_battmgr_xm_group);
+		if (ret || !IS_REACHABLE(CONFIG_TYPEC_UCSI))
+			return ret;
+
+		INIT_DELAYED_WORK(&battmgr->mipps_work, qcom_battmgr_mipps_work);
+		battmgr->mipps_nb.notifier_call = qcom_battmgr_mipps_notify;
+		ret = qcom_mipps_register_notifier(&battmgr->mipps_nb);
+		if (ret)
+			return ret;
+		spin_lock_irq(&battmgr->xm_lock);
+		WRITE_ONCE(battmgr->mipps_enabled, true);
+		spin_unlock_irq(&battmgr->xm_lock);
+		ret = devm_add_action_or_reset(dev, qcom_battmgr_mipps_stop, battmgr);
+		if (ret)
+			return ret;
+		mipps_queue(battmgr, msecs_to_jiffies(250));
+	}
 
 	return 0;
 }
