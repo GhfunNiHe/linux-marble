@@ -28,15 +28,6 @@
  */
 #define UCSI_TIMEOUT_MS		10000
 
-/*
- * UCSI_SWAP_TIMEOUT_MS - Timeout for role swap requests
- *
- * 5 seconds is close to the time it takes for CapsCounter to reach 0, so even
- * if the PPM does not generate Connector Change events before that with
- * partners that do not support USB Power Delivery, this should still work.
- */
-#define UCSI_SWAP_TIMEOUT_MS	5000
-
 void ucsi_notify_common(struct ucsi *ucsi, u32 cci)
 {
 	/* Ignore bogus data in CCI if busy indicator is set. */
@@ -1383,6 +1374,8 @@ static void ucsi_partner_change(struct ucsi_connector *con)
 static int ucsi_check_connection(struct ucsi_connector *con)
 {
 	u8 prev_state = UCSI_CONSTAT(con, CONNECTED);
+	u8 prev_role = UCSI_CONSTAT(con, PWR_DIR);
+	u8 prev_mode = UCSI_CONSTAT(con, PWR_OPMODE);
 	int ret;
 
 	ret = ucsi_get_connector_status(con, false);
@@ -1390,6 +1383,12 @@ static int ucsi_check_connection(struct ucsi_connector *con)
 		dev_err(con->ucsi->dev, "GET_CONNECTOR_STATUS failed (%d)\n", ret);
 		return ret;
 	}
+
+	if (prev_state != UCSI_CONSTAT(con, CONNECTED) ||
+	    prev_role != UCSI_CONSTAT(con, PWR_DIR))
+		ucsi_mipps_port_changed(con, true);
+	else if (prev_mode != UCSI_CONSTAT(con, PWR_OPMODE))
+		ucsi_mipps_port_changed(con, false);
 
 	if (UCSI_CONSTAT(con, CONNECTED)) {
 		if (prev_state)
@@ -1477,6 +1476,11 @@ static void ucsi_handle_connector_change(struct work_struct *work)
 
 	change = UCSI_CONSTAT(con, CHANGE);
 	role = UCSI_CONSTAT(con, PWR_DIR);
+
+	if (change & (UCSI_CONSTAT_CONNECT_CHANGE | UCSI_CONSTAT_POWER_DIR_CHANGE))
+		ucsi_mipps_port_changed(con, true);
+	else if (change & (UCSI_CONSTAT_POWER_OPMODE_CHANGE | UCSI_CONSTAT_PARTNER_CHANGE))
+		ucsi_mipps_port_changed(con, false);
 
 	if ((change & UCSI_CONSTAT_POWER_DIR_CHANGE) && role != prev_role) {
 		typec_set_pwr_role(con->port, role);
@@ -1793,9 +1797,31 @@ out_unlock:
 	return ret;
 }
 
+static int ucsi_dr_set(struct typec_port *port, enum typec_data_role role)
+{
+	struct ucsi_connector *con = typec_get_drvdata(port);
+	int ret;
+
+	ucsi_mipps_role_lock(con);
+	ret = ucsi_dr_swap(port, role);
+	ucsi_mipps_role_unlock(con);
+	return ret;
+}
+
+static int ucsi_pr_set(struct typec_port *port, enum typec_role role)
+{
+	struct ucsi_connector *con = typec_get_drvdata(port);
+	int ret;
+
+	ucsi_mipps_role_lock(con);
+	ret = ucsi_pr_swap(port, role);
+	ucsi_mipps_role_unlock(con);
+	return ret;
+}
+
 static const struct typec_operations ucsi_ops = {
-	.dr_set = ucsi_dr_swap,
-	.pr_set = ucsi_pr_swap
+	.dr_set = ucsi_dr_set,
+	.pr_set = ucsi_pr_set
 };
 
 /* Caller must call fwnode_handle_put() after use */
@@ -2001,6 +2027,8 @@ static void ucsi_unregister_port(struct ucsi_connector *con)
 {
 	struct ucsi_work *uwork;
 
+	ucsi_mipps_port_del(con);
+
 	if (con->wq) {
 		mutex_lock(&con->lock);
 		ucsi_unregister_partner(con);
@@ -2150,6 +2178,8 @@ static int ucsi_init(struct ucsi *ucsi)
 	mutex_unlock(&ucsi->ppm_lock);
 	if (ret)
 		return ret;
+	for (i = 0; i < ucsi->cap.num_connectors; i++)
+		ucsi_mipps_port_add(&connector[i]);
 	if (UCSI_CCI_CONNECTOR(cci))
 		ucsi_connector_change(ucsi, UCSI_CCI_CONNECTOR(cci));
 
