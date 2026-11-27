@@ -118,7 +118,9 @@ void pmic_glink_client_register(struct pmic_glink_client *client)
 }
 EXPORT_SYMBOL_GPL(pmic_glink_client_register);
 
-int pmic_glink_send(struct pmic_glink_client *client, void *data, size_t len)
+/* Check the caller's session while service changes are excluded from the send. */
+int pmic_glink_send_if(struct pmic_glink_client *client, void *data, size_t len,
+		       bool (*valid)(const void *), const void *context)
 {
 	struct pmic_glink *pg = client->pg;
 	bool timeout_reached = false;
@@ -132,6 +134,8 @@ int pmic_glink_send(struct pmic_glink_client *client, void *data, size_t len)
 
 	start = jiffies;
 	for (;;) {
+		if (valid && !valid(context))
+			return -ESTALE;
 		ret = rpmsg_send(pg->ept, data, len);
 		if (ret != -EAGAIN)
 			break;
@@ -146,6 +150,12 @@ int pmic_glink_send(struct pmic_glink_client *client, void *data, size_t len)
 	}
 
 	return ret;
+}
+EXPORT_SYMBOL_GPL(pmic_glink_send_if);
+
+int pmic_glink_send(struct pmic_glink_client *client, void *data, size_t len)
+{
+	return pmic_glink_send_if(client, data, len, NULL, NULL);
 }
 EXPORT_SYMBOL_GPL(pmic_glink_send);
 
