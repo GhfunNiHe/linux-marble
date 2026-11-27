@@ -1159,9 +1159,9 @@
 /*
  * Speakers: 2x Awinic AW88263S (register compatible with AW88261) on i2c15,
  * fed by the tertiary TDM interface like stock ("TDM-LPAIF-RX-TERTIARY"),
- * framed as I2S (2 x 32-bit slots, BCLK = 64 * fs) as set by the amp ACF.
- * 0x34 = top (also the earpiece, see gpio52), 0x35 = bottom. Pins and gpios
- * from the stock device tree.
+ * using four 32-bit slots at 96 kHz. GPIO52 switches the output of 0x34
+ * between the top loudspeaker and the front earpiece. 0x35 drives the
+ * bottom loudspeaker. Pins and GPIOs come from the stock device tree.
  */
 &i2c15 {
 	clock-frequency = <400000>;

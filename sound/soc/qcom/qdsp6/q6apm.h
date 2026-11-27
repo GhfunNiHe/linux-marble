@@ -125,6 +125,52 @@ int q6apm_graph_stop(struct q6apm_graph *graph);
 int q6apm_graph_flush(struct q6apm_graph *graph);
 
 /* Media Format */
+struct q6apm_module_format {
+	const struct audioreach_module *module;
+	const struct audioreach_module_config *format;
+};
+
+/* Shared memory is configured by the frontend in a separate step. */
+static inline int q6apm_graph_set_pcm_formats(struct q6apm_graph *graph,
+					      const struct audioreach_module_config *format,
+					      const struct q6apm_module_format *overrides,
+					      size_t num_overrides)
+{
+	const struct audioreach_module_config *cfg;
+	struct audioreach_container *container;
+	struct audioreach_sub_graph *sg;
+	struct audioreach_module *module;
+	size_t i;
+	int ret;
+
+	list_for_each_entry(sg, &graph->info->sg_list, node) {
+		list_for_each_entry(container, &sg->container_list, node) {
+			list_for_each_entry(module, &container->modules_list, node) {
+				switch (module->module_id) {
+				case MODULE_ID_WR_SHARED_MEM_EP:
+				case MODULE_ID_RD_SHARED_MEM_EP:
+				case MODULE_ID_SH_MEM_PULL_MODE:
+				case MODULE_ID_SH_MEM_PUSH_MODE:
+					continue;
+				}
+
+				cfg = format;
+				for (i = 0; i < num_overrides; i++) {
+					if (module == overrides[i].module) {
+						cfg = overrides[i].format;
+						break;
+					}
+				}
+
+				ret = audioreach_set_media_format(graph, module, cfg);
+				if (ret)
+					return ret;
+			}
+		}
+	}
+	return 0;
+}
+
 int q6apm_graph_media_format_pcm(struct q6apm_graph *graph,
 				 struct audioreach_module_config *cfg);
 
