@@ -1983,6 +1983,7 @@ static int qcom_geni_serial_suspend(struct device *dev)
 	struct qcom_geni_serial_port *port = dev_get_drvdata(dev);
 	struct uart_port *uport = &port->uport;
 	struct qcom_geni_private_data *private_data = uport->private_data;
+	int ret;
 
 	/*
 	 * This is done so we can hit the lowest possible state in suspend
@@ -1992,7 +1993,17 @@ static int qcom_geni_serial_suspend(struct device *dev)
 		geni_icc_set_tag(&port->se, QCOM_ICC_TAG_ACTIVE_ONLY);
 		geni_icc_set_bw(&port->se);
 	}
-	return uart_suspend_port(private_data->drv, uport);
+
+	/*
+	 * serial core sets uport->suspended before calling ->shutdown().
+	 * Mask the level IRQ while the ISR cannot acknowledge it. If the
+	 * port shuts down, its own disable_irq() lasts until ->startup().
+	 */
+	disable_irq(uport->irq);
+	ret = uart_suspend_port(private_data->drv, uport);
+	enable_irq(uport->irq);
+
+	return ret;
 }
 
 static int qcom_geni_serial_resume(struct device *dev)
