@@ -645,9 +645,7 @@ config VIDEO_OV64B40
 	depends on OF && GPIOLIB
 	select V4L2_CCI_I2C
 	help
-	  This is a Video4Linux2 sensor driver for the OmniVision
-	  OV64B40
-	  camera.
+	  This is a Video4Linux2 sensor driver for the OmniVision OV64B40.
 
 	  To compile this driver as a module, choose M here: the
 	  module will be called ov64b40.

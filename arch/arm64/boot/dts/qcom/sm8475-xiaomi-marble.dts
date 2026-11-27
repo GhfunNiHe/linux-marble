@@ -9,6 +9,7 @@
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/leds/common.h>
+#include <dt-bindings/media/video-interfaces.h>
 #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
 
@@ -247,6 +248,32 @@
 			reg = <0x0 0xb8000000 0x0 0x2b00000>;
 			no-map;
 		};
+	};
+
+	vreg_cam_wide_avdd: regulator-cam-wide-avdd {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_wide_avdd";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&tlmm 64 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <100>;
+		vin-supply = <&pm8350c_bob>;
+		pinctrl-0 = <&cam_wide_avdd_default>;
+		pinctrl-names = "default";
+	};
+
+	vreg_cam_wide_dvdd: regulator-cam-wide-dvdd {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_wide_dvdd";
+		regulator-min-microvolt = <1100000>;
+		regulator-max-microvolt = <1100000>;
+		gpio = <&tlmm 2 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <100>;
+		vin-supply = <&pm8350_s12>;
+		pinctrl-0 = <&cam_wide_dvdd_default>;
+		pinctrl-names = "default";
 	};
 
 	vph_pwr: vph-pwr-regulator {
@@ -1409,6 +1436,34 @@
 		output-low;
 	};
 
+	cam_mclk2_default: cam-mclk2-default-state {
+		pins = "gpio102";
+		function = "cam_mclk";
+		drive-strength = <4>;
+		bias-disable;
+	};
+
+	cam_wide_reset_default: cam-wide-reset-default-state {
+		pins = "gpio126";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_wide_avdd_default: cam-wide-avdd-default-state {
+		pins = "gpio64";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_wide_dvdd_default: cam-wide-dvdd-default-state {
+		pins = "gpio2";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
 	cam_mclk5_default: cam-mclk5-default-state {
 		pins = "gpio105";
 		function = "cam_mclk";
@@ -1534,6 +1589,39 @@
 	};
 };
 
+&cci0_i2c1 {
+	clock-frequency = <400000>;
+
+	/* Rear main camera wiring from dianqk's marble port. */
+	camera@10 {
+		compatible = "ovti,ov64b40";
+		reg = <0x10>;
+		orientation = <1>;
+		rotation = <270>;
+
+		clocks = <&camcc CAM_CC_MCLK2_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK2_CLK>;
+		assigned-clock-rates = <19200000>;
+
+		reset-gpios = <&tlmm 126 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_mclk2_default &cam_wide_reset_default>;
+
+		avdd-supply = <&vreg_cam_wide_avdd>;
+		dvdd-supply = <&vreg_cam_wide_dvdd>;
+		dovdd-supply = <&pm8450_l4>;
+
+		port {
+			ov64b40_ep: endpoint {
+				bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
+				data-lanes = <1 2 3>;
+				link-frequencies = /bits/ 64 <842000000>;
+				remote-endpoint = <&csiphy2_ep>;
+			};
+		};
+	};
+};
+
 &cci1 {
 	status = "okay";
 };
@@ -1604,6 +1692,15 @@
 				data-lanes = <0>;
 				link-frequencies = /bits/ 64 <336000000>;
 				remote-endpoint = <&gc02m1_ep>;
+			};
+		};
+
+		port@2 {
+			csiphy2_ep: endpoint {
+				bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
+				data-lanes = <0 1 2>;
+				link-frequencies = /bits/ 64 <842000000>;
+				remote-endpoint = <&ov64b40_ep>;
 			};
 		};
 
