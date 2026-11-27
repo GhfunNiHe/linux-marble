@@ -6,8 +6,7 @@
  * Register init derived from GalaxyCore GC02Mx family tables (Rockchip
  * gc02m2 / MTK gc02m1ofilm); chip-id is GC02M1-specific 0x02e0 @ 0xf0.
  *
- * Evidence: evidence/cam-slaveaddr-re-2026-10-19.md (CamX sensorDriverData
- * idReg=0xf0, id=0x02e0, slave 0x6e → Linux reg 0x37).
+ * Marble port by LazyBonesLZY, commit 9cd21b4d29b0.
  */
 
 #include <linux/clk.h>
@@ -25,7 +24,8 @@
 #include <media/media-entity.h>
 
 #define GC02M1_CHIP_ID			0x02e0
-#define GC02M1_REG_CHIP_ID		CCI_REG16(0xf0)
+#define GC02M1_REG_CHIP_ID_H		CCI_REG8(0xf0)
+#define GC02M1_REG_CHIP_ID_L		CCI_REG8(0xf1)
 
 #define GC02M1_REG_PAGE			CCI_REG8(0xfe)
 #define GC02M1_REG_STREAM		CCI_REG8(0x3e)
@@ -34,6 +34,8 @@
 
 #define GC02M1_REG_EXPOSURE_H		CCI_REG8(0x03)
 #define GC02M1_REG_EXPOSURE_L		CCI_REG8(0x04)
+#define GC02M1_REG_FRAME_LENGTH_H	CCI_REG8(0x41)
+#define GC02M1_REG_FRAME_LENGTH_L	CCI_REG8(0x42)
 #define GC02M1_EXPOSURE_MIN		4
 #define GC02M1_EXPOSURE_MARGIN		16
 
@@ -44,7 +46,8 @@
 
 #define GC02M1_NATIVE_WIDTH		1600
 #define GC02M1_NATIVE_HEIGHT		1200
-#define GC02M1_HTS			0x0448
+/* Registers 0x05 and 0x06 count pairs of pixel clocks. */
+#define GC02M1_HTS			(0x0448 * 2)
 #define GC02M1_VTS_DEF			0x04f4
 #define GC02M1_VTS_MIN			GC02M1_VTS_DEF
 #define GC02M1_VTS_MAX			0x1fff
@@ -57,9 +60,14 @@
 
 #define GC02M1_MCLK_FREQ		(19200000)
 
+enum gc02m1_supply {
+	GC02M1_DOVDD,
+	GC02M1_AVDD,
+};
+
 static const char *const gc02m1_supply_name[] = {
-	"dovdd",
-	"avdd",
+	[GC02M1_DOVDD] = "dovdd",
+	[GC02M1_AVDD] = "avdd",
 };
 
 struct gc02m1 {
@@ -295,18 +303,20 @@ static const s64 gc02m1_link_freq_menu[] = {
 
 static int gc02m1_identify(struct gc02m1 *gc02m1)
 {
-	u64 chip_id;
-	int ret;
+	u64 id_h, id_l, chip_id;
+	int ret = 0;
 
 	if (gc02m1->identified)
 		return 0;
 
-	ret = cci_read(gc02m1->regmap, GC02M1_REG_CHIP_ID, &chip_id, NULL);
+	cci_read(gc02m1->regmap, GC02M1_REG_CHIP_ID_H, &id_h, &ret);
+	cci_read(gc02m1->regmap, GC02M1_REG_CHIP_ID_L, &id_l, &ret);
 	if (ret) {
 		dev_err(gc02m1->dev, "failed to read chip id: %d\n", ret);
 		return ret;
 	}
 
+	chip_id = (id_h << 8) | id_l;
 	if (chip_id != GC02M1_CHIP_ID) {
 		dev_err(gc02m1->dev, "unexpected chip id 0x%04llx (want 0x%04x)\n",
 			chip_id, GC02M1_CHIP_ID);
@@ -324,35 +334,37 @@ static int gc02m1_power_on(struct device *dev)
 	struct gc02m1 *gc02m1 = to_gc02m1(sd);
 	int ret;
 
-	ret = regulator_bulk_enable(ARRAY_SIZE(gc02m1_supply_name),
-				    gc02m1->supplies);
-	if (ret) {
-		dev_err(dev, "failed to enable regulators: %d\n", ret);
-		return ret;
-	}
-
-	ret = clk_prepare_enable(gc02m1->xclk);
-	if (ret) {
-		dev_err(dev, "failed to enable xclk: %d\n", ret);
-		goto disable_regs;
-	}
-
+	/* The marble module releases reset before starting its reference clock. */
+	gpiod_set_value_cansleep(gc02m1->reset_gpio, 1);
 	fsleep(1000);
-
+	ret = regulator_enable(gc02m1->supplies[GC02M1_DOVDD].consumer);
+	if (ret)
+		return ret;
+	fsleep(1000);
+	ret = regulator_enable(gc02m1->supplies[GC02M1_AVDD].consumer);
+	if (ret)
+		goto disable_dovdd;
+	fsleep(1000);
 	gpiod_set_value_cansleep(gc02m1->reset_gpio, 0);
-	fsleep(10000);
-
-	ret = gc02m1_identify(gc02m1);
+	fsleep(1000);
+	ret = clk_prepare_enable(gc02m1->xclk);
 	if (ret)
 		goto assert_reset;
+	fsleep(5000);
 
-	return 0;
+	ret = gc02m1_identify(gc02m1);
+	if (!ret)
+		return 0;
 
+	clk_disable_unprepare(gc02m1->xclk);
+	fsleep(5000);
 assert_reset:
 	gpiod_set_value_cansleep(gc02m1->reset_gpio, 1);
-	clk_disable_unprepare(gc02m1->xclk);
-disable_regs:
-	regulator_bulk_disable(ARRAY_SIZE(gc02m1_supply_name), gc02m1->supplies);
+	fsleep(1000);
+	regulator_disable(gc02m1->supplies[GC02M1_AVDD].consumer);
+	fsleep(1000);
+disable_dovdd:
+	regulator_disable(gc02m1->supplies[GC02M1_DOVDD].consumer);
 	return ret;
 }
 
@@ -361,31 +373,48 @@ static int gc02m1_power_off(struct device *dev)
 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 	struct gc02m1 *gc02m1 = to_gc02m1(sd);
 
-	gpiod_set_value_cansleep(gc02m1->reset_gpio, 1);
 	clk_disable_unprepare(gc02m1->xclk);
-	regulator_bulk_disable(ARRAY_SIZE(gc02m1_supply_name), gc02m1->supplies);
+	fsleep(5000);
+	gpiod_set_value_cansleep(gc02m1->reset_gpio, 1);
+	fsleep(1000);
+	regulator_disable(gc02m1->supplies[GC02M1_AVDD].consumer);
+	fsleep(1000);
+	regulator_disable(gc02m1->supplies[GC02M1_DOVDD].consumer);
+	fsleep(2000);
 	return 0;
 }
 
 static int gc02m1_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct gc02m1 *gc02m1 = container_of(ctrl->handler, struct gc02m1, ctrls);
+	unsigned int frame_length = GC02M1_NATIVE_HEIGHT + ctrl->val;
 	int ret = 0;
+
+	if (ctrl->id == V4L2_CID_VBLANK) {
+		__v4l2_ctrl_modify_range(gc02m1->exposure, GC02M1_EXPOSURE_MIN,
+					 frame_length - GC02M1_EXPOSURE_MARGIN,
+					 1, gc02m1->exposure->default_value);
+	}
 
 	if (!pm_runtime_get_if_in_use(gc02m1->dev))
 		return 0;
 
+	cci_write(gc02m1->regmap, GC02M1_REG_PAGE, 0x00, &ret);
 	switch (ctrl->id) {
 	case V4L2_CID_EXPOSURE:
-		ret = cci_write(gc02m1->regmap, GC02M1_REG_PAGE, 0x00, NULL);
-		ret = cci_write(gc02m1->regmap, GC02M1_REG_EXPOSURE_H,
-				(ctrl->val >> 8) & 0x3f, &ret);
-		ret = cci_write(gc02m1->regmap, GC02M1_REG_EXPOSURE_L,
-				ctrl->val & 0xff, &ret);
+		cci_write(gc02m1->regmap, GC02M1_REG_EXPOSURE_H,
+			  ctrl->val >> 8, &ret);
+		cci_write(gc02m1->regmap, GC02M1_REG_EXPOSURE_L,
+			  ctrl->val & 0xff, &ret);
 		break;
 	case V4L2_CID_ANALOGUE_GAIN:
-		ret = cci_write(gc02m1->regmap, GC02M1_REG_PAGE, 0x00, NULL);
-		ret = cci_write(gc02m1->regmap, GC02M1_REG_AGAIN, ctrl->val, &ret);
+		cci_write(gc02m1->regmap, GC02M1_REG_AGAIN, ctrl->val, &ret);
+		break;
+	case V4L2_CID_VBLANK:
+		cci_write(gc02m1->regmap, GC02M1_REG_FRAME_LENGTH_H,
+			  frame_length >> 8, &ret);
+		cci_write(gc02m1->regmap, GC02M1_REG_FRAME_LENGTH_L,
+			  frame_length & 0xff, &ret);
 		break;
 	default:
 		break;
@@ -402,12 +431,17 @@ static const struct v4l2_ctrl_ops gc02m1_ctrl_ops = {
 static int gc02m1_init_controls(struct gc02m1 *gc02m1)
 {
 	struct v4l2_ctrl_handler *hdl = &gc02m1->ctrls;
+	struct v4l2_fwnode_device_properties props;
 	s64 exposure_max = GC02M1_VTS_DEF - GC02M1_EXPOSURE_MARGIN;
 	s64 hblank = GC02M1_HTS - GC02M1_NATIVE_WIDTH;
 	s64 vblank_def = GC02M1_VTS_DEF - GC02M1_NATIVE_HEIGHT;
 	int ret;
 
-	ret = v4l2_ctrl_handler_init(hdl, 6);
+	ret = v4l2_fwnode_device_parse(gc02m1->dev, &props);
+	if (ret)
+		return ret;
+
+	ret = v4l2_ctrl_handler_init(hdl, 8);
 	if (ret)
 		return ret;
 
@@ -435,8 +469,8 @@ static int gc02m1_init_controls(struct gc02m1 *gc02m1)
 					  GC02M1_AGAIN_MIN, GC02M1_AGAIN_MAX, 1,
 					  GC02M1_AGAIN_DEFAULT);
 
-	if (hdl->error) {
-		ret = hdl->error;
+	ret = v4l2_ctrl_new_fwnode_properties(hdl, NULL, &props);
+	if (ret) {
 		v4l2_ctrl_handler_free(hdl);
 		return ret;
 	}
@@ -700,21 +734,25 @@ static int gc02m1_probe(struct i2c_client *client)
 	if (ret)
 		goto err_finalize;
 
-	pm_runtime_set_active(dev);
+	ret = pm_runtime_set_active(dev);
+	if (ret)
+		goto err_power_off;
+	pm_runtime_get_noresume(dev);
 	pm_runtime_enable(dev);
-	pm_runtime_idle(dev);
 
 	ret = v4l2_async_register_subdev_sensor(&gc02m1->sd);
-	if (ret) {
-		gc02m1_power_off(dev);
+	if (ret)
 		goto err_rpm;
-	}
 
+	pm_runtime_put(dev);
 	return 0;
 
 err_rpm:
 	pm_runtime_disable(dev);
+	pm_runtime_put_noidle(dev);
 	pm_runtime_set_suspended(dev);
+err_power_off:
+	gc02m1_power_off(dev);
 err_finalize:
 	v4l2_subdev_cleanup(&gc02m1->sd);
 err_entity:
@@ -758,5 +796,6 @@ static struct i2c_driver gc02m1_i2c_driver = {
 };
 module_i2c_driver(gc02m1_i2c_driver);
 
+MODULE_AUTHOR("LazyBonesLZY <lazyboneslzy@users.noreply.github.com>");
 MODULE_DESCRIPTION("GalaxyCore GC02M1 camera sensor driver");
 MODULE_LICENSE("GPL");

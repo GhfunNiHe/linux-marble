@@ -14,6 +14,9 @@ description:
   data interface and an I2C control bus. Chip id is read as a 16-bit value
   from register 0xf0 and equals 0x02e0 (distinct from GC02M2 0x02f0).
 
+allOf:
+  - $ref: /schemas/media/video-interface-devices.yaml#
+
 properties:
   compatible:
     const: galaxycore,gc02m1
@@ -68,7 +71,7 @@ required:
   - reset-gpios
   - port
 
-additionalProperties: false
+unevaluatedProperties: false
 
 examples:
   - |

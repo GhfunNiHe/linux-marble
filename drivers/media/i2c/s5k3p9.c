@@ -3,6 +3,7 @@
  * Samsung S5K3P9 Camera Sensor driver
  *
  * Copyright (c) 2025 Shandorman <98683030+jiganomegsdfdf@users.noreply.github.com>
+ * Marble port and chip identification by LazyBonesLZY (43f9a3d1966f, 92b483f186ef).
  */
 
 #include <linux/clk.h>
@@ -27,17 +28,23 @@
 #define S5K3P9_REG_CHIP_ID		CCI_REG16(0x0000)
 
 #define S5K3P9_REG_EXPO			CCI_REG16(0x0202)
-#define S5K3P9_EXPOSURE_MIN		2
-#define S5K3P9_EXPOSURE_MARGIN	2
+#define S5K3P9_EXPOSURE_MIN		3
+#define S5K3P9_EXPOSURE_MARGIN		3
 
 #define S5K3P9_REG_GAIN			CCI_REG16(0x0204)
-#define S5K3P9_ANA_GAIN_MIN		0x100
-#define S5K3P9_ANA_GAIN_MAX		0x8000
-#define S5K3P9_ANA_GAIN_DEFAULT	0x8000
+/* The S5K3P9SP analogue gain code has 32 steps per unit gain. */
+#define S5K3P9_ANA_GAIN_MIN		0x20
+#define S5K3P9_ANA_GAIN_MAX		0x200
 
-#define S5K3P9_DATA_LANES				4
+#define S5K3P9_REG_TEST_PATTERN		CCI_REG16(0x0600)
+#define S5K3P9_COLOR_BARS		2
 
-#define S5K3P9_BITS_PER_SAMPLE				10
+/* The binned mode uses horizontal and vertical flip (0x0101 = 3). */
+#define S5K3P9_MBUS_CODE		MEDIA_BUS_FMT_SGBRG10_1X10
+
+#define S5K3P9_DATA_LANES		4
+/* 19.2 MHz external clock, VT PLL multiplier 255, divisors 5 and 7. */
+#define S5K3P9_PIXEL_RATE		(19200000ULL * 255 * 4 / (5 * 7))
 
 static const char * const s5k3p9_supply_names[] = {
 	"vio",
@@ -1696,14 +1703,10 @@ static const s64 link_freq_menu_items[] = {
 	600000000,
 };
 
-static u64 to_pixel_rate(u32 f_index)
-{
-	u64 pixel_rate = link_freq_menu_items[f_index] * 2 * S5K3P9_DATA_LANES;
-
-	do_div(pixel_rate, S5K3P9_BITS_PER_SAMPLE);
-
-	return pixel_rate;
-}
+static const char * const s5k3p9_test_patterns[] = {
+	"Disabled",
+	"Color Bars",
+};
 
 static int s5k3p9_check_hwcfg(struct device *dev, struct s5k3p9 *s5k3p9)
 {
@@ -1727,6 +1730,12 @@ static int s5k3p9_check_hwcfg(struct device *dev, struct s5k3p9 *s5k3p9)
 	if (ret)
 		return ret;
 
+	if (bus_cfg.bus.mipi_csi2.num_data_lanes != S5K3P9_DATA_LANES) {
+		dev_err(dev, "four CSI-2 data lanes required\n");
+		ret = -EINVAL;
+		goto out;
+	}
+
 	for (i = 0; i < ARRAY_SIZE(link_freq_menu_items); i++) {
 		for (j = 0; j < bus_cfg.nr_of_link_frequencies; j++) {
 			if (link_freq_menu_items[i] ==
@@ -1742,6 +1751,7 @@ static int s5k3p9_check_hwcfg(struct device *dev, struct s5k3p9 *s5k3p9)
 		}
 	}
 
+out:
 	v4l2_fwnode_endpoint_free(&bus_cfg);
 
 	return ret;
@@ -1754,7 +1764,7 @@ static int __s5k3p9_start_stream(struct s5k3p9 *s5k3p9)
 	ret = cci_multi_reg_write(s5k3p9->regmap, s5k3p9_early_init_regs, ARRAY_SIZE(s5k3p9_early_init_regs), NULL);
 	if (ret)
 		return ret;
-	
+
 	usleep_range(3000, 4000);
 
 	ret = cci_multi_reg_write(s5k3p9->regmap, s5k3p9_init_regs, ARRAY_SIZE(s5k3p9_init_regs), NULL);
@@ -1769,28 +1779,6 @@ static int __s5k3p9_start_stream(struct s5k3p9 *s5k3p9)
 	ret = __v4l2_ctrl_handler_setup(s5k3p9->subdev.ctrl_handler);
 	if (ret)
 		return ret;
-
-	ret = cci_write(s5k3p9->regmap, CCI_REG16(0x0104), 0x0100, NULL);
-	if (ret)
-		return ret;
-
-	ret = cci_write(s5k3p9->regmap, CCI_REG16(0x0340), 3008, NULL);
-	if (ret)
-		return ret;
-	
-	ret = cci_write(s5k3p9->regmap, S5K3P9_REG_EXPO, 2000, NULL);
-	if (ret)
-		return ret;
-
-	ret = cci_write(s5k3p9->regmap, S5K3P9_REG_GAIN, S5K3P9_ANA_GAIN_DEFAULT, NULL);
-	if (ret)
-		return ret;
-
-
-	ret = cci_write(s5k3p9->regmap, CCI_REG16(0x0104), 0x0000, NULL);
-	if (ret)
-		return ret;
-
 
 	ret = cci_multi_reg_write(s5k3p9->regmap, s5k3p9_streamon_regs, ARRAY_SIZE(s5k3p9_streamon_regs), NULL);
 	if (ret)
@@ -1835,14 +1823,14 @@ static int s5k3p9_s_stream(struct v4l2_subdev *sd, int on)
 			goto err_rpm_put;
 		}
 	} else {
-		__s5k3p9_stop_stream(s5k3p9);
+		ret = __s5k3p9_stop_stream(s5k3p9);
 		pm_runtime_put(&client->dev);
 	}
 
 	s5k3p9->streaming = on;
 	mutex_unlock(&s5k3p9->mutex);
 
-	return 0;
+	return ret;
 
 err_rpm_put:
 	pm_runtime_put(&client->dev);
@@ -1870,7 +1858,7 @@ static int s5k3p9_enum_frame_sizes(struct v4l2_subdev *sd,
 				    struct v4l2_subdev_state *sd_state,
 				    struct v4l2_subdev_frame_size_enum *fse)
 {
-	if (fse->index != 0)
+	if (fse->index != 0 || fse->code != S5K3P9_MBUS_CODE)
 		return -EINVAL;
 
 	fse->min_width  = 2304;
@@ -1886,6 +1874,9 @@ static void s5k3p9_fill_fmt(struct v4l2_mbus_framefmt *fmt)
 	fmt->width = 2304;
 	fmt->height = 1728;
 	fmt->field = V4L2_FIELD_NONE;
+	fmt->colorspace = V4L2_COLORSPACE_RAW;
+	fmt->xfer_func = V4L2_XFER_FUNC_NONE;
+	fmt->quantization = V4L2_QUANTIZATION_FULL_RANGE;
 }
 
 static int s5k3p9_get_fmt(struct v4l2_subdev *sd,
@@ -1971,6 +1962,16 @@ static int s5k3p9_set_ctrl(struct v4l2_ctrl *ctrl)
 		return 0;
 
 	switch (ctrl->id) {
+	case V4L2_CID_EXPOSURE:
+		ret = cci_write(s5k3p9->regmap, S5K3P9_REG_EXPO, ctrl->val, NULL);
+		break;
+	case V4L2_CID_ANALOGUE_GAIN:
+		ret = cci_write(s5k3p9->regmap, S5K3P9_REG_GAIN, ctrl->val, NULL);
+		break;
+	case V4L2_CID_TEST_PATTERN:
+		ret = cci_write(s5k3p9->regmap, S5K3P9_REG_TEST_PATTERN,
+				ctrl->val ? S5K3P9_COLOR_BARS : 0, NULL);
+		break;
 	default:
 		ret = -EINVAL;
 		break;
@@ -2017,12 +2018,11 @@ static int s5k3p9_initialize_controls(struct s5k3p9 *s5k3p9)
 	struct v4l2_fwnode_device_properties props;
 	s64 exposure_max;
 	s64 vblank_def;
-	s64 pixel_rate;
 	s64 h_blank;
 	int ret;
 
 	handler = &s5k3p9->ctrl_handler;
-	ret = v4l2_ctrl_handler_init(handler, 7);
+	ret = v4l2_ctrl_handler_init(handler, 9);
 	if (ret)
 		return ret;
 
@@ -2033,9 +2033,9 @@ static int s5k3p9_initialize_controls(struct s5k3p9 *s5k3p9)
 	if (ctrl)
 		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
-	pixel_rate = to_pixel_rate(0);
-	v4l2_ctrl_new_std(handler, NULL, V4L2_CID_PIXEL_RATE, 0, pixel_rate, 1,
-			  pixel_rate);
+	v4l2_ctrl_new_std(handler, NULL, V4L2_CID_PIXEL_RATE,
+			  S5K3P9_PIXEL_RATE, S5K3P9_PIXEL_RATE, 1,
+			  S5K3P9_PIXEL_RATE);
 
 	h_blank = 6144 - 2304;
 	v4l2_ctrl_new_std(handler, NULL, V4L2_CID_HBLANK, h_blank, h_blank, 1,
@@ -2046,17 +2046,22 @@ static int s5k3p9_initialize_controls(struct s5k3p9 *s5k3p9)
 			  vblank_def);
 
 	exposure_max = 3008 - S5K3P9_EXPOSURE_MARGIN;
-	v4l2_ctrl_new_std(handler, NULL,
+	v4l2_ctrl_new_std(handler, &s5k3p9_ctrl_ops,
 			  V4L2_CID_EXPOSURE,
 			  S5K3P9_EXPOSURE_MIN,
 			  exposure_max,
 			  1,
-			  exposure_max);
+			  0x100);
 
-	v4l2_ctrl_new_std(handler, NULL,
+	v4l2_ctrl_new_std(handler, &s5k3p9_ctrl_ops,
 			  V4L2_CID_ANALOGUE_GAIN, S5K3P9_ANA_GAIN_MIN,
 			  S5K3P9_ANA_GAIN_MAX, 1,
-			  S5K3P9_ANA_GAIN_DEFAULT);
+			  S5K3P9_ANA_GAIN_MIN);
+
+	v4l2_ctrl_new_std_menu_items(handler, &s5k3p9_ctrl_ops,
+				     V4L2_CID_TEST_PATTERN,
+				     ARRAY_SIZE(s5k3p9_test_patterns) - 1,
+				     0, 0, s5k3p9_test_patterns);
 
 	if (handler->error) {
 		ret = handler->error;
@@ -2086,7 +2091,7 @@ static int s5k3p9_check_sensor_id(struct s5k3p9 *s5k3p9)
 {
 	u64 chip_id;
 	int ret;
-	
+
 	/* Validate the chip ID */
 	ret = cci_read(s5k3p9->regmap, S5K3P9_REG_CHIP_ID, &chip_id, NULL);
 	if (ret < 0) {
@@ -2136,6 +2141,7 @@ static int s5k3p9_power_on(struct device *dev)
 	return 0;
 
 disable_clk:
+	gpiod_set_value_cansleep(s5k3p9->reset_gpio, 1);
 	clk_disable_unprepare(s5k3p9->mclk);
 disable_regulator:
 	regulator_bulk_disable(ARRAY_SIZE(s5k3p9_supply_names),
@@ -2185,7 +2191,7 @@ static int s5k3p9_probe(struct i2c_client *client)
 	v4l2_i2c_subdev_init(&s5k3p9->subdev, client, &s5k3p9_subdev_ops);
 	s5k3p9->subdev.internal_ops = &s5k3p9_internal_ops;
 
-	s5k3p9->fmt.code = MEDIA_BUS_FMT_SRGGB10_1X10;
+	s5k3p9->fmt.code = S5K3P9_MBUS_CODE;
 
 	s5k3p9->mclk = devm_clk_get(s5k3p9->dev, NULL);
 	if (IS_ERR(s5k3p9->mclk))
@@ -2195,7 +2201,7 @@ static int s5k3p9_probe(struct i2c_client *client)
 	if (ret < 0)
 		return dev_err_probe(s5k3p9->dev, ret, "failed to set mclk frequency\n");
 
-	s5k3p9->reset_gpio = devm_gpiod_get(s5k3p9->dev, "reset", GPIOD_OUT_LOW);
+	s5k3p9->reset_gpio = devm_gpiod_get(s5k3p9->dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(s5k3p9->reset_gpio))
 		return dev_err_probe(s5k3p9->dev, PTR_ERR(s5k3p9->reset_gpio),
 				     "failed to get reset-gpios\n");
@@ -2239,23 +2245,28 @@ static int s5k3p9_probe(struct i2c_client *client)
 		goto err_clean_entity;
 	}
 
-	pm_runtime_set_active(s5k3p9->dev);
+	ret = pm_runtime_set_active(s5k3p9->dev);
+	if (ret)
+		goto err_power_off;
+	pm_runtime_get_noresume(s5k3p9->dev);
 	pm_runtime_enable(s5k3p9->dev);
 
-	ret = v4l2_async_register_subdev(&s5k3p9->subdev);
+	ret = v4l2_async_register_subdev_sensor(&s5k3p9->subdev);
 	if (ret) {
 		dev_err_probe(s5k3p9->dev, ret, "failed to register V4L2 subdev\n");
-		goto err_power_off;
+		goto err_disable_pm;
 	}
 
-	pm_runtime_idle(s5k3p9->dev);
+	pm_runtime_put(s5k3p9->dev);
 
 	return 0;
 
+err_disable_pm:
+	pm_runtime_disable(s5k3p9->dev);
+	pm_runtime_put_noidle(s5k3p9->dev);
+	pm_runtime_set_suspended(s5k3p9->dev);
 err_power_off:
 	s5k3p9_power_off(s5k3p9->dev);
-	pm_runtime_disable(s5k3p9->dev);
-	pm_runtime_set_suspended(s5k3p9->dev);
 err_clean_entity:
 	media_entity_cleanup(&s5k3p9->subdev.entity);
 err_free_handler:
@@ -2302,5 +2313,6 @@ static struct i2c_driver s5k3p9_i2c_driver = {
 module_i2c_driver(s5k3p9_i2c_driver);
 
 MODULE_AUTHOR("Shandorman <98683030+jiganomegsdfdf@users.noreply.github.com>");
+MODULE_AUTHOR("LazyBonesLZY <lazyboneslzy@users.noreply.github.com>");
 MODULE_DESCRIPTION("Samsung S5K3P9 camera sensor driver");
 MODULE_LICENSE("GPL v2");

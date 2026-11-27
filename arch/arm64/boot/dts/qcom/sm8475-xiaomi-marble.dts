@@ -1408,6 +1408,66 @@
 		bias-pull-down;
 		output-low;
 	};
+
+	cam_mclk5_default: cam-mclk5-default-state {
+		pins = "gpio105";
+		function = "cam_mclk";
+		drive-strength = <4>;
+		bias-disable;
+	};
+
+	cam_mclk5_suspend: cam-mclk5-suspend-state {
+		pins = "gpio105";
+		function = "cam_mclk";
+		drive-strength = <4>;
+		bias-pull-down;
+	};
+
+	cam_reset1_default: cam-reset1-default-state {
+		pins = "gpio127";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-high;
+	};
+
+	cam_reset1_suspend: cam-reset1-suspend-state {
+		pins = "gpio127";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+		output-low;
+	};
+
+	cam_mclk0_default: cam-mclk0-default-state {
+		pins = "gpio100";
+		function = "cam_mclk";
+		drive-strength = <4>;
+		bias-disable;
+	};
+
+	cam_mclk0_suspend: cam-mclk0-suspend-state {
+		pins = "gpio100";
+		function = "cam_mclk";
+		drive-strength = <4>;
+		bias-pull-down;
+	};
+
+	cam_reset3_default: cam-reset3-default-state {
+		pins = "gpio128";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-high;
+	};
+
+	cam_reset3_suspend: cam-reset3-suspend-state {
+		pins = "gpio128";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+		output-low;
+	};
 };
 
 &cci0 {
@@ -1443,10 +1503,69 @@
 			};
 		};
 	};
+
+	/* Front camera, ported to marble by LazyBonesLZY. */
+	camera@10 {
+		compatible = "samsung,s5k3p9";
+		reg = <0x10>;
+		orientation = <0>;
+		rotation = <270>;
+
+		clocks = <&camcc CAM_CC_MCLK5_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK5_CLK>;
+		assigned-clock-rates = <19200000>;
+
+		reset-gpios = <&tlmm 127 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default", "suspend";
+		pinctrl-0 = <&cam_mclk5_default &cam_reset1_default>;
+		pinctrl-1 = <&cam_mclk5_suspend &cam_reset1_suspend>;
+
+		vio-supply = <&pm8450_l4>;
+		vana-supply = <&pm8008j_l7>;
+		vdig-supply = <&pm8008j_l1>;
+
+		port {
+			s5k3p9_ep: endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <600000000>;
+				remote-endpoint = <&csiphy3_ep>;
+			};
+		};
+	};
 };
 
 &cci1 {
 	status = "okay";
+};
+
+&cci1_i2c0 {
+	/* Rear macro camera, ported to marble by LazyBonesLZY. */
+	camera@37 {
+		compatible = "galaxycore,gc02m1";
+		reg = <0x37>;
+		orientation = <1>;
+		rotation = <90>;
+
+		clocks = <&camcc CAM_CC_MCLK0_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK0_CLK>;
+		assigned-clock-rates = <19200000>;
+
+		reset-gpios = <&tlmm 128 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default", "suspend";
+		pinctrl-0 = <&cam_mclk0_default &cam_reset3_default>;
+		pinctrl-1 = <&cam_mclk0_suspend &cam_reset3_suspend>;
+
+		dovdd-supply = <&pm8008j_l5>;
+		avdd-supply = <&pm8008j_l4>;
+
+		port {
+			gc02m1_ep: endpoint {
+				data-lanes = <1>;
+				link-frequencies = /bits/ 64 <336000000>;
+				remote-endpoint = <&csiphy1_ep>;
+			};
+		};
+	};
 };
 
 /*
@@ -1471,9 +1590,30 @@
 	ports {
 		port@0 {
 			csiphy0_ep: endpoint {
+				clock-lanes = <7>;
 				data-lanes = <0 1 2 3>;
 				link-frequencies = /bits/ 64 <360000000>;
 				remote-endpoint = <&imx355_ep>;
+			};
+		};
+
+		/* Macro GC02M1 → CSIPHY1 (stock csiphy-sd-index = 1) */
+		port@1 {
+			csiphy1_ep: endpoint {
+				clock-lanes = <7>;
+				data-lanes = <0>;
+				link-frequencies = /bits/ 64 <336000000>;
+				remote-endpoint = <&gc02m1_ep>;
+			};
+		};
+
+		/* Front S5K3P9 → CSIPHY3 (stock csiphy-sd-index = 3) */
+		port@3 {
+			csiphy3_ep: endpoint {
+				clock-lanes = <7>;
+				data-lanes = <0 1 2 3>;
+				link-frequencies = /bits/ 64 <600000000>;
+				remote-endpoint = <&s5k3p9_ep>;
 			};
 		};
 	};
