@@ -1263,7 +1263,6 @@ static const struct csiphy_lane_regs lane_regs_sm8450_cphy_3876[] = {
 	{0x026C, 0x3D, 0, CSIPHY_DEFAULT_PARAMS},
 	{0x0290, 0x02, 0, CSIPHY_DEFAULT_PARAMS},
 	{0x0214, 0x09, 0, CSIPHY_DEFAULT_PARAMS},
-	{0x108C, 0x00, 0, CSIPHY_DEFAULT_PARAMS},
 	{0x0670, 0x00, 0, CSIPHY_DEFAULT_PARAMS},
 	{0x0674, 0x03, 0, CSIPHY_DEFAULT_PARAMS},
 	{0x0678, 0x2E, 0, CSIPHY_DEFAULT_PARAMS},
@@ -1280,6 +1279,7 @@ static const struct csiphy_lane_regs lane_regs_sm8450_cphy_3876[] = {
 	{0x0A6C, 0x3D, 0, CSIPHY_DEFAULT_PARAMS},
 	{0x0A90, 0x02, 0, CSIPHY_DEFAULT_PARAMS},
 	{0x0A14, 0x09, 0, CSIPHY_DEFAULT_PARAMS},
+	{0x108C, 0x00, 0, CSIPHY_DEFAULT_PARAMS},
 };
 
 /* up to 2100 Msym/s per trio */
@@ -1292,7 +1292,6 @@ static const struct csiphy_lane_regs lane_regs_sm8450_cphy_4788[] = {
 	{0x026C, 0x3D, 0, CSIPHY_DEFAULT_PARAMS},
 	{0x0290, 0x02, 0, CSIPHY_DEFAULT_PARAMS},
 	{0x0214, 0x00, 0, CSIPHY_DEFAULT_PARAMS},
-	{0x108C, 0x00, 0, CSIPHY_DEFAULT_PARAMS},
 	{0x0670, 0x00, 0, CSIPHY_DEFAULT_PARAMS},
 	{0x0674, 0x03, 0, CSIPHY_DEFAULT_PARAMS},
 	{0x0678, 0x20, 0, CSIPHY_DEFAULT_PARAMS},
@@ -1309,6 +1308,7 @@ static const struct csiphy_lane_regs lane_regs_sm8450_cphy_4788[] = {
 	{0x0A6C, 0x3D, 0, CSIPHY_DEFAULT_PARAMS},
 	{0x0A90, 0x02, 0, CSIPHY_DEFAULT_PARAMS},
 	{0x0A14, 0x00, 0, CSIPHY_DEFAULT_PARAMS},
+	{0x108C, 0x00, 0, CSIPHY_DEFAULT_PARAMS},
 };
 
 /* up to 2500 Msym/s per trio */
@@ -1321,7 +1321,6 @@ static const struct csiphy_lane_regs lane_regs_sm8450_cphy_5700[] = {
 	{0x026C, 0x3D, 0, CSIPHY_DEFAULT_PARAMS},
 	{0x0290, 0x02, 0, CSIPHY_DEFAULT_PARAMS},
 	{0x0214, 0x00, 0, CSIPHY_DEFAULT_PARAMS},
-	{0x108C, 0x00, 0, CSIPHY_DEFAULT_PARAMS},
 	{0x0670, 0x00, 0, CSIPHY_DEFAULT_PARAMS},
 	{0x0674, 0x03, 0, CSIPHY_DEFAULT_PARAMS},
 	{0x0678, 0x20, 0, CSIPHY_DEFAULT_PARAMS},
@@ -1338,6 +1337,7 @@ static const struct csiphy_lane_regs lane_regs_sm8450_cphy_5700[] = {
 	{0x0A6C, 0x3D, 0, CSIPHY_DEFAULT_PARAMS},
 	{0x0A90, 0x02, 0, CSIPHY_DEFAULT_PARAMS},
 	{0x0A14, 0x00, 0, CSIPHY_DEFAULT_PARAMS},
+	{0x108C, 0x00, 0, CSIPHY_DEFAULT_PARAMS},
 };
 
 static const struct csiphy_data_rate_regs data_rate_regs_sm8450_cphy[] = {
@@ -1570,12 +1570,16 @@ static void csiphy_lanes_enable(struct csiphy_device *csiphy,
 {
 	struct csiphy_lanes_cfg *c = &cfg->csi2->lane_cfg;
 	struct csiphy_device_regs *regs = csiphy->regs;
+	bool sm8450_cphy = cfg->csi2->cphy && csiphy->camss->res->version == CAMSS_8450;
 	u8 settle_cnt;
 	u8 enable_mask;
 	u8 val;
 	int i;
 
-	if (cfg->csi2->cphy)
+	if (sm8450_cphy)
+		/* CSIPHY v2.1.3 uses 200 ps units for the 6 ns settle time. */
+		settle_cnt = 30;
+	else if (cfg->csi2->cphy)
 		settle_cnt = CSIPHY_CPHY_SETTLE_CNT;
 	else
 		settle_cnt = csiphy_settle_cnt_calc(link_freq,
@@ -1604,8 +1608,7 @@ static void csiphy_lanes_enable(struct csiphy_device *csiphy,
 	writel_relaxed(val, csiphy->base +
 		       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 6));
 
-	if (cfg->csi2->cphy &&
-	    csiphy->camss->res->version == CAMSS_8450) {
+	if (sm8450_cphy) {
 		/*
 		 * v2.1.3 three-phase common configuration, as the vendor
 		 * driver's csiphy_common_reg_2_1_3: CTRL7 0x7a, CTRL33 cleared.
@@ -1616,6 +1619,7 @@ static void csiphy_lanes_enable(struct csiphy_device *csiphy,
 			       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 7));
 		writel_relaxed(0x00, csiphy->base +
 			       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 33));
+		csiphy_configure_data_rate(csiphy, cfg, link_freq);
 	} else if (cfg->csi2->cphy) {
 		/*
 		 * The three-phase common configuration, from the same
@@ -1647,11 +1651,14 @@ static void csiphy_lanes_enable(struct csiphy_device *csiphy,
 	if (cfg->csi2->cphy) {
 		csiphy_gen2_config_lanes(csiphy, regs->lane_regs_cphy,
 					 regs->lane_array_size_cphy, settle_cnt);
-		csiphy_configure_data_rate(csiphy, cfg, link_freq);
-		/* v2.1.3: three-phase reset exit (csiphy_reset_exit_reg_2_1_3) */
-		if (csiphy->camss->res->version == CAMSS_8450)
-			writel_relaxed(0x0e, csiphy->base +
-				       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 0));
+		if (sm8450_cphy) {
+			/* Wait for the v2.1.3 three-phase reset to finish. */
+			writel(0x0e, csiphy->base +
+			       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 0));
+			usleep_range(3048, 3100);
+		} else {
+			csiphy_configure_data_rate(csiphy, cfg, link_freq);
+		}
 	} else if (csiphy_is_gen2(csiphy->camss->res->version)) {
 		csiphy_gen2_config_lanes(csiphy, regs->lane_regs,
 					 regs->lane_array_size, settle_cnt);

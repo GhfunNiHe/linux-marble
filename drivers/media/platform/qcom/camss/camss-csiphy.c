@@ -153,7 +153,13 @@ static int csiphy_set_clock_rates(struct csiphy_device *csiphy)
 		struct camss_clock *clock = &csiphy->clock[i];
 
 		if (csiphy->rate_set[i]) {
-			u64 min_rate = link_freq / 4;
+			/*
+			 * C-PHY carries 16 bits per 7 symbols at twice the
+			 * link frequency. The PHY clock runs at 1/32 of the
+			 * resulting bit rate per trio.
+			 */
+			u64 min_rate = csiphy->cfg.csi2->cphy ?
+				       div_u64(link_freq, 7) : link_freq / 4;
 			long round_rate;
 
 			camss_add_clock_margin(&min_rate);
