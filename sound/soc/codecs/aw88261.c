@@ -96,7 +96,7 @@ static void aw88261_dev_pwd(struct aw_device *aw_dev, bool pwd)
 		regmap_update_bits(aw_dev->regmap, AW88261_SYSCTRL_REG,
 				~AW88261_PWDN_MASK, AW88261_PWDN_POWER_DOWN_VALUE);
 		if (aw_dev->chip_id == AW88263S_CHIP_ID)
-			regmap_set_bits(aw_dev->regmap, AW88261_SYSCTRL_REG, BIT(15));
+			regmap_set_bits(aw_dev->regmap, AW88261_SYSCTRL_REG, AW_PID_2032_ULS_MODE);
 	} else {
 		regmap_update_bits(aw_dev->regmap, AW88261_SYSCTRL_REG,
 				~AW88261_PWDN_MASK, AW88261_PWDN_WORKING_VALUE);
@@ -490,8 +490,12 @@ static int aw88261_dev_reg_update(struct aw88261 *aw88261,
 			reg_val &= (AW88261_AMPPD_MASK & AW88261_PWDN_MASK & AW88261_HMUTE_MASK);
 			reg_val |= read_val;
 
-			/* enable uls hmute */
-			if (aw_dev->chip_id != AW88263S_CHIP_ID) {
+			if (aw_dev->chip_id == AW88263S_CHIP_ID) {
+				/* Hold the standby setting until the chip wakes. */
+				aw88261->profile_uls_mode = reg_val & AW_PID_2032_ULS_MODE;
+				if (read_val & AW88261_PWDN_POWER_DOWN_VALUE)
+					reg_val |= AW_PID_2032_ULS_MODE;
+			} else {
 				reg_val &= AW88261_ULS_HMUTE_MASK;
 				reg_val |= AW88261_ULS_HMUTE_ENABLE_VALUE;
 			}
@@ -548,8 +552,6 @@ static int aw88261_dev_reg_update(struct aw88261 *aw88261,
 	/* keep min volume and mute */
 	aw88261_dev_set_volume(aw_dev, vol_desc->mute_volume);
 	aw88261_dev_mute(aw_dev, true);
-	if (aw_dev->chip_id == AW88263S_CHIP_ID)
-		regmap_set_bits(aw_dev->regmap, AW88261_SYSCTRL_REG, BIT(15));
 
 	return ret;
 }
@@ -637,7 +639,15 @@ static int aw88261_dev_start(struct aw88261 *aw88261)
 	aw88261_dev_mute(aw_dev, true);
 
 	/* power on */
-	aw88261_dev_pwd(aw_dev, false);
+	if (aw_dev->chip_id == AW88263S_CHIP_ID) {
+		ret = regmap_update_bits(aw_dev->regmap, AW88261_SYSCTRL_REG,
+					 ~AW88261_PWDN_MASK | AW_PID_2032_ULS_MODE,
+					 AW88261_PWDN_WORKING_VALUE | aw88261->profile_uls_mode);
+		if (ret)
+			goto pll_check_fail;
+	} else {
+		aw88261_dev_pwd(aw_dev, false);
+	}
 	usleep_range(AW88261_2000_US, AW88261_2000_US + 10);
 
 	ret = aw88261_dev_configure_syspll(aw88261);
