@@ -8,14 +8,11 @@
 #include <crypto/utils.h>
 #include <linux/auxiliary_bus.h>
 #include <linux/delay.h>
-#include <linux/devm-helpers.h>
-#include <linux/hex.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
-#include <linux/pid.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/random.h>
@@ -27,6 +24,7 @@
 #include <linux/usb/qcom_mipps.h>
 
 #include "qcom_battmgr_mipps_keys.h"
+#include "qcom_battmgr_marble_fg.h"
 
 #define BATTMGR_CHEMISTRY_LEN	4
 #define BATTMGR_STRING_LEN	128
@@ -143,23 +141,6 @@ struct qcom_battmgr_xm_digest {
 	u8 digest[32];
 	u8 slave;
 	u8 reserved[3];
-};
-
-enum qcom_battmgr_fg_phase {
-	FG_IDLE,
-	FG_SELECTED,
-	FG_CHALLENGE_SENT,
-	FG_RESPONSE_READ,
-};
-
-/* The verifier writes the verdict after comparing the response to its own HMAC. */
-struct qcom_battmgr_fg_session {
-	pid_t tgid;
-	u64 start_time;
-	ktime_t deadline;
-	int generation;
-	enum qcom_battmgr_fg_phase phase;
-	u8 challenge[32];
 };
 
 struct qcom_battmgr_xm_xfer {
@@ -405,6 +386,7 @@ struct qcom_battmgr {
 	struct completion ack;
 
 	bool service_up;
+	bool stopping;
 
 	struct qcom_battmgr_info info;
 	struct qcom_battmgr_status status;
@@ -418,8 +400,11 @@ struct qcom_battmgr {
 	/* The rpmsg callback can run concurrently with a request timing out. */
 	spinlock_t xm_lock;
 	struct qcom_battmgr_xm_xfer *xm_xfer;
-	struct qcom_battmgr_fg_session fg;
+	struct delayed_work fg_work;
 	atomic_t fg_generation;
+	int fg_work_generation;
+	unsigned int fg_attempts;
+	bool fg_enabled;
 
 	struct delayed_work mipps_work;
 	struct notifier_block mipps_nb;
@@ -1331,6 +1316,15 @@ static const struct power_supply_desc sm8350_wls_psy_desc = {
 };
 
 static void mipps_queue(struct qcom_battmgr *bm, unsigned long delay);
+static void marble_fg_queue(struct qcom_battmgr *bm, unsigned long delay);
+
+static void marble_fg_new_session(struct qcom_battmgr *bm)
+{
+	if (READ_ONCE(bm->fg_enabled)) {
+		atomic_inc(&bm->fg_generation);
+		marble_fg_queue(bm, msecs_to_jiffies(500));
+	}
+}
 
 static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
 				      const struct qcom_battmgr_message *msg,
@@ -1349,6 +1343,7 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
 	switch (notification) {
 	case NOTIF_BAT_INFO:
 		battmgr->info.valid = false;
+		marble_fg_new_session(battmgr);
 		fallthrough;
 	case NOTIF_BAT_STATUS:
 	case NOTIF_BAT_PROPERTY:
@@ -1356,6 +1351,7 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
 		power_supply_changed(battmgr->bat_psy);
 		break;
 	case NOTIF_USB_PROPERTY:
+		marble_fg_queue(battmgr, msecs_to_jiffies(500));
 		mipps_queue(battmgr, msecs_to_jiffies(250));
 		power_supply_changed(battmgr->usb_psy);
 		break;
@@ -1594,8 +1590,8 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			battmgr->status.health = le32_to_cpu(resp->intval.value);
 			break;
 		case BATT_PRESENT:
-			if (battmgr->info.present && !resp->intval.value)
-				atomic_inc(&battmgr->fg_generation);
+			if (!!battmgr->info.present != !!resp->intval.value)
+				marble_fg_new_session(battmgr);
 			battmgr->info.present = le32_to_cpu(resp->intval.value);
 			break;
 		case BATT_CHG_TYPE:
@@ -1683,8 +1679,8 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 
 		switch (property) {
 		case USB_ONLINE:
-			if (battmgr->usb.online && !resp->intval.value)
-				atomic_inc(&battmgr->fg_generation);
+			if (!!battmgr->usb.online != !!resp->intval.value)
+				marble_fg_new_session(battmgr);
 			battmgr->usb.online = le32_to_cpu(resp->intval.value);
 			break;
 		case USB_VOLT_NOW:
@@ -1758,9 +1754,25 @@ out_complete:
 	complete(&battmgr->ack);
 }
 
-/* Caller holds the shared battery-manager mutex; firmware handles one RPC at a time. */
-static int qcom_battmgr_xm_request(struct qcom_battmgr *battmgr, u32 opcode, u32 prop,
-				   void *data, size_t size)
+struct marble_fg_guard {
+	struct qcom_battmgr *bm;
+	int generation;
+	ktime_t deadline;
+};
+
+static bool marble_fg_valid(const void *context)
+{
+	const struct marble_fg_guard *guard = context;
+
+	return READ_ONCE(guard->bm->fg_enabled) && READ_ONCE(guard->bm->service_up) &&
+	       guard->generation == atomic_read(&guard->bm->fg_generation) &&
+	       ktime_before(ktime_get_boottime(), guard->deadline);
+}
+
+/* The battery-manager mutex serializes all firmware requests. */
+static int qcom_battmgr_xm_session_request(struct qcom_battmgr *battmgr, u32 opcode, u32 prop,
+					   void *data, size_t size,
+					   const struct marble_fg_guard *guard)
 {
 	union {
 		struct pmic_glink_hdr hdr;
@@ -1812,7 +1824,10 @@ static int qcom_battmgr_xm_request(struct qcom_battmgr *battmgr, u32 opcode, u32
 	battmgr->xm_xfer = &xfer;
 	spin_unlock_irqrestore(&battmgr->xm_lock, flags);
 
-	ret = pmic_glink_send(battmgr->client, &req, len);
+	if (guard)
+		ret = pmic_glink_send_if(battmgr->client, &req, len, marble_fg_valid, guard);
+	else
+		ret = pmic_glink_send(battmgr->client, &req, len);
 	if (!ret && !wait_for_completion_timeout(&xfer.ack, HZ))
 		ret = -ETIMEDOUT;
 
@@ -1821,7 +1836,15 @@ static int qcom_battmgr_xm_request(struct qcom_battmgr *battmgr, u32 opcode, u32
 	if (!ret)
 		ret = xfer.status;
 	spin_unlock_irqrestore(&battmgr->xm_lock, flags);
+	if (!ret && guard && !marble_fg_valid(guard))
+		ret = -ESTALE;
 	return ret;
+}
+
+static int qcom_battmgr_xm_request(struct qcom_battmgr *battmgr, u32 opcode, u32 prop,
+				   void *data, size_t size)
+{
+	return qcom_battmgr_xm_session_request(battmgr, opcode, prop, data, size, NULL);
 }
 
 /* 0x50 also carries unsolicited charger logs. Only acknowledge the outstanding RPC. */
@@ -2373,114 +2396,191 @@ XM_RO(pump_main_ibus_ma, XM_PUMP_MAIN_IBUS, false);
 XM_RO(pump_slave_ibus_ma, XM_PUMP_SLAVE_IBUS, false);
 XM_RO(pump_vbus_mv, XM_PUMP_VBUS, false);
 
-static int qcom_battmgr_fg_check(struct qcom_battmgr *battmgr)
+/* Both profiles are explicitly supported by the published sheng verifier. */
+static bool marble_fg_matches(const u8 *challenge, const u8 *response)
 {
-	struct qcom_battmgr_fg_session *fg = &battmgr->fg;
+	u8 expected[SHA256_DIGEST_SIZE];
+	bool matched = false;
+	int i;
 
-	lockdep_assert_held(&battmgr->lock);
-	if (fg->phase == FG_IDLE)
-		return 0;
+	for (i = 0; i < ARRAY_SIZE(marble_fg_profiles); i++) {
+		hmac_sha256_usingrawkey(marble_fg_profiles[i], sizeof(marble_fg_profiles[i]),
+					challenge, SHA256_DIGEST_SIZE, expected);
+		matched |= !crypto_memneq(response, expected, sizeof(expected));
+	}
+	memzero_explicit(expected, sizeof(expected));
+	return matched;
+}
 
-	if (fg->generation != atomic_read(&battmgr->fg_generation) ||
-	    !ktime_before(ktime_get_boottime(), fg->deadline)) {
-		fg->phase = FG_IDLE;
-		return 0;
+/* Presence and USB edges invalidate a challenge, including during the firmware wait. */
+static int marble_fg_check_connection(struct marble_fg_guard *guard)
+{
+	struct qcom_battmgr *bm = guard->bm;
+	int ret;
+
+	lockdep_assert_held(&bm->lock);
+	if (!marble_fg_valid(guard))
+		return -ESTALE;
+	ret = qcom_battmgr_request_property(bm, BATTMGR_BAT_PROPERTY_GET, BATT_PRESENT, 0);
+	if (ret)
+		return ret < 0 ? ret : -EREMOTEIO;
+	if (!bm->info.present)
+		return -ENODEV;
+	ret = qcom_battmgr_request_property(bm, BATTMGR_USB_PROPERTY_GET, USB_ONLINE, 0);
+	if (ret)
+		return ret < 0 ? ret : -EREMOTEIO;
+	return marble_fg_valid(guard) ? 0 : -ESTALE;
+}
+
+/* 0 denotes a fresh proof and readback, 1 an already authenticated gauge. */
+static int marble_fg_authenticate(struct qcom_battmgr *bm, int generation)
+{
+	struct marble_fg_guard guard = {
+		.bm = bm,
+		.generation = generation,
+		.deadline = ktime_add_ms(ktime_get_boottime(), 12000),
+	};
+	u8 challenge[SHA256_DIGEST_SIZE], response[SHA256_DIGEST_SIZE];
+	__le32 status = 0;
+	int i, ret;
+
+	mutex_lock(&bm->lock);
+	ret = marble_fg_check_connection(&guard);
+	if (ret)
+		goto unlock;
+	ret = qcom_battmgr_xm_session_request(bm, BATTMGR_XM_PROPERTY_GET, XM_FG_AUTHENTIC,
+					      &status, sizeof(status), &guard);
+	if (ret)
+		goto unlock;
+	if (le32_to_cpu(status) > 1) {
+		ret = -EBADMSG;
+		goto unlock;
+	}
+	dev_info(bm->dev, "main fuel gauge: initial ADSP authentic=%u\n", le32_to_cpu(status));
+	if (status) {
+		ret = 1;
+		goto unlock;
 	}
 
-	if (fg->tgid != task_tgid_nr(current) ||
-	    fg->start_time != current->group_leader->start_boottime)
-		return -EBUSY;
-	return 0;
+	get_random_bytes(challenge, sizeof(challenge));
+	ret = qcom_battmgr_xm_session_request(bm, BATTMGR_XM_PROPERTY_SET, XM_VERIFY_DIGEST,
+					      challenge, sizeof(challenge), &guard);
+	if (ret)
+		goto unlock;
+
+	/* Stock waits 1.4 s. Some firmware returns the SET echo until the gauge is ready. */
+	for (i = 0; i < 5; i++) {
+		mutex_unlock(&bm->lock);
+		msleep(i ? 500 : 1400);
+		mutex_lock(&bm->lock);
+		ret = qcom_battmgr_xm_session_request(bm, BATTMGR_XM_PROPERTY_GET, XM_VERIFY_DIGEST,
+						      response, sizeof(response), &guard);
+		if (ret)
+			goto unlock;
+		if (crypto_memneq(response, challenge, sizeof(response)))
+			break;
+	}
+	if (i == 5) {
+		ret = -EBADMSG;
+		goto unlock;
+	}
+	if (!marble_fg_matches(challenge, response)) {
+		ret = -EKEYREJECTED;
+		goto unlock;
+	}
+
+	ret = marble_fg_check_connection(&guard);
+	if (ret)
+		goto unlock;
+	status = cpu_to_le32(1);
+	ret = qcom_battmgr_xm_session_request(bm, BATTMGR_XM_PROPERTY_SET, XM_FG_AUTHENTIC,
+					      &status, sizeof(status), &guard);
+	if (ret)
+		goto unlock;
+	status = 0;
+	ret = qcom_battmgr_xm_session_request(bm, BATTMGR_XM_PROPERTY_GET, XM_FG_AUTHENTIC,
+					      &status, sizeof(status), &guard);
+	if (!ret && le32_to_cpu(status) != 1)
+		ret = -EIO;
+	if (!ret)
+		dev_info(bm->dev, "main fuel gauge: fresh HMAC matched, ADSP authentic=1\n");
+unlock:
+	mutex_unlock(&bm->lock);
+	memzero_explicit(challenge, sizeof(challenge));
+	memzero_explicit(response, sizeof(response));
+	return ret;
 }
 
-static ssize_t verify_slave_flag_show(struct device *dev, struct device_attribute *attr, char *buf)
+static void marble_fg_queue(struct qcom_battmgr *bm, unsigned long delay)
 {
-	return sysfs_emit(buf, "0\n");
+	unsigned long flags;
+
+	spin_lock_irqsave(&bm->xm_lock, flags);
+	if (bm->fg_enabled && READ_ONCE(bm->service_up))
+		queue_delayed_work(system_freezable_wq, &bm->fg_work, delay);
+	spin_unlock_irqrestore(&bm->xm_lock, flags);
 }
 
-static ssize_t verify_slave_flag_store(struct device *dev, struct device_attribute *attr,
-				       const char *buf, size_t count)
+#define MARBLE_FG_MAX_ATTEMPTS	3
+
+static void qcom_battmgr_fg_work(struct work_struct *work)
 {
-	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
-	struct qcom_battmgr_fg_session *fg = &battmgr->fg;
-	unsigned int selector;
+	struct qcom_battmgr *bm = container_of(to_delayed_work(work), struct qcom_battmgr,
+					       fg_work);
+	int generation = atomic_read(&bm->fg_generation);
 	int ret;
 
-	if (kstrtouint(buf, 10, &selector))
-		return -EINVAL;
+	if (!READ_ONCE(bm->fg_enabled) || !READ_ONCE(bm->service_up))
+		return;
+	if (generation != bm->fg_work_generation) {
+		bm->fg_work_generation = generation;
+		bm->fg_attempts = 0;
+	}
+	if (bm->fg_attempts >= MARBLE_FG_MAX_ATTEMPTS) {
+		struct marble_fg_guard guard = {
+			.bm = bm, .generation = generation,
+			.deadline = ktime_add_ms(ktime_get_boottime(), 12000),
+		};
 
-	guard(mutex)(&battmgr->lock);
-	ret = qcom_battmgr_fg_check(battmgr);
-	if (ret)
-		return ret;
-	/* The marble verifier selects the main gauge before writing its challenge. */
-	fg->phase = FG_IDLE;
-	if (selector)
-		return -EOPNOTSUPP;
-
-	fg->tgid = task_tgid_nr(current);
-	fg->start_time = current->group_leader->start_boottime;
-	fg->generation = atomic_read(&battmgr->fg_generation);
-	/* The original verifier waits 1.4 s between its SET and GET. */
-	fg->deadline = ktime_add_ms(ktime_get_boottime(), 10000);
-	fg->phase = FG_SELECTED;
-	return count;
+		/* A USB notification can report a new cable even without any sysfs readers. */
+		mutex_lock(&bm->lock);
+		marble_fg_check_connection(&guard);
+		mutex_unlock(&bm->lock);
+		return;
+	}
+	if (!rng_is_initialized()) {
+		marble_fg_queue(bm, HZ);
+		return;
+	}
+	bm->fg_attempts++;
+	ret = marble_fg_authenticate(bm, generation);
+	if (generation != atomic_read(&bm->fg_generation)) {
+		marble_fg_queue(bm, HZ);
+		return;
+	}
+	if (ret >= 0) {
+		bm->fg_attempts = MARBLE_FG_MAX_ATTEMPTS;
+		if (!ret)
+			power_supply_changed(bm->bat_psy);
+		return;
+	}
+	dev_info(bm->dev, "main fuel gauge: authentication attempt %u/%u failed (%d)\n",
+		 bm->fg_attempts, MARBLE_FG_MAX_ATTEMPTS, ret);
+	if (bm->fg_attempts < MARBLE_FG_MAX_ATTEMPTS)
+		marble_fg_queue(bm, 2 * HZ);
 }
-static DEVICE_ATTR_ADMIN_RW(verify_slave_flag);
 
-static ssize_t verify_digest_store(struct device *dev, struct device_attribute *attr,
-				   const char *buf, size_t count)
+static void marble_fg_stop(void *data)
 {
-	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
-	struct qcom_battmgr_fg_session *fg = &battmgr->fg;
-	size_t len = count;
-	int ret;
+	struct qcom_battmgr *bm = data;
 
-	if (len && (buf[len - 1] == '\n' || buf[len - 1] == '\0'))
-		len--;
-	guard(mutex)(&battmgr->lock);
-	ret = qcom_battmgr_fg_check(battmgr);
-	if (ret)
-		return ret;
-	if (fg->phase != FG_SELECTED)
-		return -EPROTO;
-
-	fg->phase = FG_IDLE;
-	if (len != 2 * sizeof(fg->challenge) ||
-	    hex2bin(fg->challenge, buf, sizeof(fg->challenge)))
-		return -EINVAL;
-	ret = qcom_battmgr_xm_request(battmgr, BATTMGR_XM_PROPERTY_SET, XM_VERIFY_DIGEST,
-				      fg->challenge, sizeof(fg->challenge));
-	if (ret)
-		return ret;
-	fg->phase = FG_CHALLENGE_SENT;
-	return count;
+	mutex_lock(&bm->lock);
+	spin_lock_irq(&bm->xm_lock);
+	WRITE_ONCE(bm->fg_enabled, false);
+	spin_unlock_irq(&bm->xm_lock);
+	mutex_unlock(&bm->lock);
+	cancel_delayed_work_sync(&bm->fg_work);
 }
-
-static ssize_t verify_digest_show(struct device *dev, struct device_attribute *attr, char *buf)
-{
-	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
-	struct qcom_battmgr_fg_session *fg = &battmgr->fg;
-	u8 digest[sizeof(fg->challenge)];
-	int ret;
-
-	guard(mutex)(&battmgr->lock);
-	ret = qcom_battmgr_fg_check(battmgr);
-	if (ret)
-		return ret;
-	if (fg->phase != FG_CHALLENGE_SENT)
-		return -EPROTO;
-	fg->phase = FG_IDLE;
-	ret = qcom_battmgr_xm_request(battmgr, BATTMGR_XM_PROPERTY_GET, XM_VERIFY_DIGEST,
-				      digest, sizeof(digest));
-	if (ret)
-		return ret;
-	if (!memcmp(digest, fg->challenge, sizeof(digest)))
-		return -EBADMSG;
-	fg->phase = FG_RESPONSE_READ;
-	return sysfs_emit(buf, "%*phN\n", (int)sizeof(digest), digest);
-}
-static DEVICE_ATTR_ADMIN_RW(verify_digest);
 
 static ssize_t authentic_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -2497,35 +2597,9 @@ static ssize_t authentic_show(struct device *dev, struct device_attribute *attr,
 	return sysfs_emit(buf, "%u\n", value);
 }
 
-static ssize_t authentic_store(struct device *dev, struct device_attribute *attr,
-			      const char *buf, size_t count)
-{
-	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
-	struct qcom_battmgr_fg_session *fg = &battmgr->fg;
-	u32 result;
-	__le32 value;
-	int ret;
-
-	if (kstrtou32(buf, 10, &result) || result > 1)
-		return -EINVAL;
-	guard(mutex)(&battmgr->lock);
-	ret = qcom_battmgr_fg_check(battmgr);
-	if (ret)
-		return ret;
-	if (fg->phase != FG_RESPONSE_READ)
-		return -EPROTO;
-
-	fg->phase = FG_IDLE;
-	value = cpu_to_le32(result);
-	ret = qcom_battmgr_xm_request(battmgr, BATTMGR_XM_PROPERTY_SET, XM_FG_AUTHENTIC,
-				      &value, sizeof(value));
-	return ret ? ret : count;
-}
-static DEVICE_ATTR_ADMIN_RW(authentic);
+static DEVICE_ATTR_RO(authentic);
 
 static struct attribute *qcom_battmgr_xm_attrs[] = {
-	&dev_attr_verify_slave_flag.attr,
-	&dev_attr_verify_digest.attr,
 	&dev_attr_authentic.attr,
 	&dev_attr_request_vdm_cmd.attr,
 	&xm_verify_process.attr.attr,
@@ -2577,6 +2651,7 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
 	if (ret)
 		dev_err(battmgr->dev, "failed to request power notifications\n");
 
+	marble_fg_queue(battmgr, msecs_to_jiffies(500));
 	mipps_queue(battmgr, msecs_to_jiffies(250));
 
 	/* Properties returned -EAGAIN until now, make userspace re-read them */
@@ -2587,14 +2662,15 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
 static void qcom_battmgr_pdr_notify(void *priv, int state)
 {
 	struct qcom_battmgr *battmgr = priv;
+	unsigned long flags;
 
+	spin_lock_irqsave(&battmgr->xm_lock, flags);
 	if (state == SERVREG_SERVICE_STATE_UP) {
-		WRITE_ONCE(battmgr->service_up, true);
-		schedule_work(&battmgr->enable_work);
+		if (!battmgr->stopping) {
+			WRITE_ONCE(battmgr->service_up, true);
+			schedule_work(&battmgr->enable_work);
+		}
 	} else {
-		unsigned long flags;
-
-		spin_lock_irqsave(&battmgr->xm_lock, flags);
 		WRITE_ONCE(battmgr->service_up, false);
 		atomic_inc(&battmgr->mipps_epoch);
 		atomic_inc(&battmgr->fg_generation);
@@ -2603,8 +2679,18 @@ static void qcom_battmgr_pdr_notify(void *priv, int state)
 			complete(&battmgr->xm_xfer->ack);
 			battmgr->xm_xfer = NULL;
 		}
-		spin_unlock_irqrestore(&battmgr->xm_lock, flags);
 	}
+	spin_unlock_irqrestore(&battmgr->xm_lock, flags);
+}
+
+static void qcom_battmgr_stop_notifications(void *data)
+{
+	struct qcom_battmgr *bm = data;
+
+	spin_lock_irq(&bm->xm_lock);
+	bm->stopping = true;
+	spin_unlock_irq(&bm->xm_lock);
+	cancel_work_sync(&bm->enable_work);
 }
 
 static const struct of_device_id qcom_battmgr_of_variants[] = {
@@ -2722,11 +2808,7 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 					     "failed to register wireless charing power supply\n");
 	}
 
-	ret = devm_work_autocancel(dev, &battmgr->enable_work,
-				   qcom_battmgr_enable_worker);
-	if (ret)
-		return ret;
-
+	INIT_WORK(&battmgr->enable_work, qcom_battmgr_enable_worker);
 	battmgr->client = devm_pmic_glink_client_alloc(dev, PMIC_GLINK_OWNER_BATTMGR,
 						       qcom_battmgr_callback,
 						       qcom_battmgr_pdr_notify,
@@ -2734,14 +2816,29 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 	if (IS_ERR(battmgr->client))
 		return PTR_ERR(battmgr->client);
 
+	/* Drain the notifier work while its GLINK client is still valid. */
+	ret = devm_add_action_or_reset(dev, qcom_battmgr_stop_notifications, battmgr);
+	if (ret)
+		return ret;
 	pmic_glink_client_register(battmgr->client);
 
 	if (battmgr->bat_const_curr_id && of_machine_is_compatible("xiaomi,marble")) {
 		dev_set_drvdata(dev, battmgr);
 		ret = devm_device_add_group(dev, &qcom_battmgr_xm_group);
-		if (ret || !IS_REACHABLE(CONFIG_TYPEC_UCSI))
+		if (ret)
 			return ret;
 
+		INIT_DELAYED_WORK(&battmgr->fg_work, qcom_battmgr_fg_work);
+		spin_lock_irq(&battmgr->xm_lock);
+		WRITE_ONCE(battmgr->fg_enabled, true);
+		spin_unlock_irq(&battmgr->xm_lock);
+		ret = devm_add_action_or_reset(dev, marble_fg_stop, battmgr);
+		if (ret)
+			return ret;
+		marble_fg_queue(battmgr, msecs_to_jiffies(500));
+
+		if (!IS_REACHABLE(CONFIG_TYPEC_UCSI))
+			return 0;
 		INIT_DELAYED_WORK(&battmgr->mipps_work, qcom_battmgr_mipps_work);
 		battmgr->mipps_nb.notifier_call = qcom_battmgr_mipps_notify;
 		ret = qcom_mipps_register_notifier(&battmgr->mipps_nb);
