@@ -3,6 +3,8 @@
 
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <linux/clk.h>
+#include <linux/cleanup.h>
+#include <linux/slab.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
@@ -12,8 +14,11 @@
 #include <sound/pcm_params.h>
 #include <linux/soundwire/sdw.h>
 #include <sound/jack.h>
+#include <sound/control.h>
+#include <sound/tlv.h>
 #include <linux/input-event-codes.h>
 #include "qdsp6/q6afe.h"
+#include "qdsp6/q6apm-voice-backend.h"
 #include "qdsp6/q6apm.h"
 #include "qdsp6/q6prm.h"
 #include "qdsp6/q6dsp-common.h"
@@ -73,14 +78,15 @@ struct qcom_snd_soc_common {
 	bool mi2s_mclk_enable;
 	bool mi2s_bclk_enable;
 	bool wcd_jack;
-	/* TDM backend rate, sample format and channels; 0 keeps 48 kHz S16_LE stereo */
+	/* TDM backend rate and sample format; zero keeps 48 kHz S16_LE. */
 	unsigned int tdm_rate;
 	snd_pcm_format_t tdm_format;
-	unsigned int tdm_channels;
 	/* TDM backends need an LPASS core vote ("tdm-vote" clock) */
 	bool tdm_hw_vote;
 	int (*snd_prepare)(struct snd_pcm_substream *substream);
 };
+
+static const struct qcom_snd_soc_common marble_priv_data;
 
 struct sc8280xp_snd_data {
 	bool stream_prepared[AFE_PORT_MAX];
@@ -92,7 +98,48 @@ struct sc8280xp_snd_data {
 	struct clk *tdm_bclk;
 	struct clk *tdm_dcodec_vote;
 	bool jack_setup;
+	struct gpio_desc *speaker_earpiece;
+	struct mutex speaker_earpiece_lock;
 };
+
+static int sc8280xp_earpiece_get(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
+	struct sc8280xp_snd_data *data = snd_soc_card_get_drvdata(card);
+	int state;
+
+	guard(mutex)(&data->speaker_earpiece_lock);
+	state = gpiod_get_value_cansleep(data->speaker_earpiece);
+	if (state < 0)
+		return state;
+	value->value.integer.value[0] = state;
+	return 0;
+}
+
+static int sc8280xp_earpiece_put(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
+	struct sc8280xp_snd_data *data = snd_soc_card_get_drvdata(card);
+	long requested = value->value.integer.value[0];
+	int state;
+
+	if (requested != 0 && requested != 1)
+		return -EINVAL;
+	guard(mutex)(&data->speaker_earpiece_lock);
+	state = gpiod_get_value_cansleep(data->speaker_earpiece);
+	if (state < 0)
+		return state;
+	if (state == requested)
+		return 0;
+	state = gpiod_set_value_cansleep(data->speaker_earpiece, requested);
+	return state ? state : 1;
+}
+
+static const struct snd_kcontrol_new sc8280xp_earpiece_control =
+	SOC_SINGLE_BOOL_EXT("Speaker Earpiece Switch", 0,
+			    sc8280xp_earpiece_get, sc8280xp_earpiece_put);
 
 static inline int sc8280xp_get_mclk_freq(struct snd_pcm_hw_params *params)
 {
@@ -129,6 +176,9 @@ static int sc8280xp_tdm_hw_params(struct snd_pcm_substream *substream,
 	int bclk_freq;
 	int ret;
 	int i;
+
+	if (q6apm_voice_backend_link(rtd))
+		return 0;
 
 	ret = qcom_snd_get_dai_tdm_slots(rtd, &cpu_cfg, &codec_cfg);
 	if (ret)
@@ -237,6 +287,13 @@ static int sc8280xp_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 					SNDRV_PCM_HW_PARAM_CHANNELS);
 	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
 
+	/* The marble headphone graph follows its frontend's negotiated format. */
+	if (data->priv == &marble_priv_data &&
+	    cpu_dai->id == RX_CODEC_DMA_RX_0) {
+		channels->min = channels->max = 2;
+		return 0;
+	}
+
 	rate->min = rate->max = 48000;
 	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
 	channels->min = 2;
@@ -255,8 +312,6 @@ static int sc8280xp_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 			snd_mask_none(fmt);
 			snd_mask_set_format(fmt, data->priv->tdm_format);
 		}
-		if (data->priv->tdm_channels)
-			channels->min = channels->max = data->priv->tdm_channels;
 		break;
 	default:
 		break;
@@ -408,7 +463,7 @@ static int sc8280xp_tdm_bclk_enable(struct snd_soc_pcm_runtime *rtd)
 	struct qcom_snd_tdm_slot_cfg codec_cfg;
 	int ret;
 
-	if (!data->tdm_bclk)
+	if (!data->tdm_bclk || q6apm_voice_backend_link(rtd))
 		return 0;
 
 	ret = qcom_snd_get_dai_tdm_slots(rtd, &cpu_cfg, &codec_cfg);
@@ -455,7 +510,8 @@ static int sc8280xp_snd_startup(struct snd_pcm_substream *substream)
 
 	ret = qcom_snd_sdw_startup(substream);
 	if (ret && sc8280xp_is_tdm(cpu_dai)) {
-		clk_disable_unprepare(data->tdm_bclk);
+		if (!q6apm_voice_backend_link(rtd))
+			clk_disable_unprepare(data->tdm_bclk);
 		clk_disable_unprepare(data->tdm_dcodec_vote);
 		clk_disable_unprepare(data->tdm_vote);
 	}
@@ -472,7 +528,8 @@ static void sc8280xp_snd_shutdown(struct snd_pcm_substream *substream)
 	qcom_snd_sdw_shutdown(substream);
 
 	if (sc8280xp_is_tdm(cpu_dai)) {
-		clk_disable_unprepare(data->tdm_bclk);
+		if (!q6apm_voice_backend_link(rtd))
+			clk_disable_unprepare(data->tdm_bclk);
 		clk_disable_unprepare(data->tdm_dcodec_vote);
 		clk_disable_unprepare(data->tdm_vote);
 	}
@@ -500,12 +557,114 @@ static void sc8280xp_add_be_ops(struct snd_soc_card *card)
 	}
 }
 
+static void sc8280xp_put_voice_node(void *node)
+{
+	of_node_put(node);
+}
+
+static int sc8280xp_add_voice_links(struct snd_soc_card *card)
+{
+	struct snd_soc_dai_link *links, *rx = NULL, *tx = NULL;
+	struct snd_soc_dai_link_component *platform;
+	struct device_node *dais;
+	int i, ret, count = card->num_links;
+
+	for (i = 0; i < count; i++) {
+		struct snd_soc_dai_link *link = &card->dai_link[i];
+
+		if (link->no_pcm && link->id == TERTIARY_TDM_RX_0)
+			rx = link;
+		else if (link->no_pcm && link->id == TX_CODEC_DMA_TX_3)
+			tx = link;
+	}
+	if (!rx || !tx)
+		return -EINVAL;
+	links = devm_kcalloc(card->dev, count + 2, sizeof(*links), GFP_KERNEL);
+	platform = devm_kcalloc(card->dev, 2, sizeof(*platform), GFP_KERNEL);
+	if (!links || !platform)
+		return -ENOMEM;
+	/* Frontends are loaded from topology, so no FE exists in the DT link array. */
+	dais = of_get_compatible_child(rx->platforms[0].of_node, "qcom,q6apm-dais");
+	if (!dais)
+		return -ENODEV;
+	ret = devm_add_action_or_reset(card->dev, sc8280xp_put_voice_node, dais);
+	if (ret)
+		return ret;
+	memcpy(links, card->dai_link, count * sizeof(*links));
+	for (i = 0; i < 2; i++) {
+		struct snd_soc_dai_link *link = &links[count + i];
+
+		*link = i ? *tx : *rx;
+		platform[i].of_node = dais;
+		link->platforms = &platform[i];
+		link->num_platforms = 1;
+		link->name = i ? Q6APM_VOICE_TX_LINK : Q6APM_VOICE_RX_LINK;
+		link->stream_name = link->name;
+		/* Leave topology PCM IDs 0..2 and BE base 16 untouched. */
+		link->id = 14 + i;
+		link->no_pcm = 0;
+		link->dynamic = 0;
+		link->playback_only = !i;
+		link->capture_only = i;
+		link->be_hw_params_fixup = NULL;
+	}
+	card->dai_link = links;
+	card->num_links = count + 2;
+	return 0;
+}
+
+/* Speaker volume attenuates Music only; Receiver retains its own full range. */
+static const DECLARE_TLV_DB_SCALE(sc8280xp_music_tlv, -8250, 25, 0);
+
+static int sc8280xp_snd_late_probe(struct snd_soc_card *card)
+{
+	static const char * const names[] = {
+		"Speaker Top Music Playback Volume",
+		"Speaker Bottom Music Playback Volume",
+	};
+	struct snd_ctl_elem_value *value __free(kfree) = kzalloc_obj(*value);
+	struct snd_kcontrol *followers[ARRAY_SIZE(names)], *receiver, *master;
+	int i, ret;
+
+	if (!value)
+		return -ENOMEM;
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		followers[i] = snd_ctl_find_id_mixer(card->snd_card, names[i]);
+		if (!followers[i])
+			return -ENODEV;
+		ret = snd_soc_limit_volume(card, names[i], 330);
+		if (ret < 0)
+			return ret;
+		value->value.integer.value[0] = 330;
+		ret = followers[i]->put(followers[i], value);
+		if (ret < 0)
+			return ret;
+	}
+	receiver = snd_ctl_find_id_mixer(card->snd_card, "Speaker Top Receiver Playback Volume");
+	if (!receiver)
+		return -ENODEV;
+	value->value.integer.value[0] = 360;
+	ret = receiver->put(receiver, value);
+	if (ret < 0)
+		return ret;
+	master = snd_ctl_make_virtual_master("Speaker Playback Volume", sc8280xp_music_tlv);
+	if (!master)
+		return -ENOMEM;
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		ret = snd_ctl_add_follower(master, followers[i]);
+		if (ret < 0) {
+			snd_ctl_free_one(master);
+			return ret;
+		}
+	}
+	return snd_ctl_add(card->snd_card, master);
+}
+
 static int sc8280xp_platform_probe(struct platform_device *pdev)
 {
 	struct snd_soc_card *card;
 	struct sc8280xp_snd_data *data;
 	struct device *dev = &pdev->dev;
-	struct gpio_desc *speaker_earpiece;
 	int ret;
 
 	card = devm_kzalloc(dev, sizeof(*card), GFP_KERNEL);
@@ -542,10 +701,10 @@ static int sc8280xp_platform_probe(struct platform_device *pdev)
 	 * Speaker/earpiece output switch (Marble: the top amplifier drives
 	 * either the top speaker or the earpiece): select the speaker.
 	 */
-	speaker_earpiece = devm_gpiod_get_optional(dev, "speaker-earpiece",
-						   GPIOD_OUT_LOW);
-	if (IS_ERR(speaker_earpiece))
-		return dev_err_probe(dev, PTR_ERR(speaker_earpiece),
+	mutex_init(&data->speaker_earpiece_lock);
+	data->speaker_earpiece = devm_gpiod_get_optional(dev, "speaker-earpiece", GPIOD_OUT_LOW);
+	if (IS_ERR(data->speaker_earpiece))
+		return dev_err_probe(dev, PTR_ERR(data->speaker_earpiece),
 				     "failed to get speaker-earpiece GPIO\n");
 
 	card->owner = THIS_MODULE;
@@ -565,6 +724,16 @@ static int sc8280xp_platform_probe(struct platform_device *pdev)
 
 	card->driver_name = data->priv->driver_name;
 	sc8280xp_add_be_ops(card);
+	if (data->priv == &marble_priv_data) {
+		if (data->speaker_earpiece) {
+			card->controls = &sc8280xp_earpiece_control;
+			card->num_controls = 1;
+		}
+		card->late_probe = sc8280xp_snd_late_probe;
+		ret = sc8280xp_add_voice_links(card);
+		if (ret)
+			return ret;
+	}
 	return devm_snd_soc_register_card(dev, card);
 }
 
@@ -661,10 +830,9 @@ static const struct qcom_snd_soc_common sm8450_priv_data = {
  * amplifiers on the tertiary TDM interface, run like stock at 96 kHz with
  * 32-bit samples in four 32-bit slots; the interface needs the LPASS core
  * vote of stock "qcom,mi2s-tdm-is-hw-vote-needed". As the stock group
- * device ("channels 3, slot_mask 7"), the backend carries three channels:
- * slot 0 top, slot 1 bottom, and slot 2, which the top amplifier's ACF
- * uses as TDM ultrasound input (SYSCTRL ULS_MODE = TDM), is driven rather
- * than left idle. The SM8450 card name keeps the qcom/sm8450 topology and
+ * device ("channels 3, slot_mask 7"), the wire carries three channels:
+ * top, bottom and a silent auxiliary slot for the top amplifier.
+ * The PCM backend stays stereo up to its final format converter. The SM8450 card name keeps the qcom/sm8450 topology and
  * UCM directories.
  */
 static const struct qcom_snd_soc_common marble_priv_data = {
@@ -679,7 +847,6 @@ static const struct qcom_snd_soc_common marble_priv_data = {
 			 SND_SOC_DAIFMT_I2S,
 	.tdm_rate = 96000,
 	.tdm_format = SNDRV_PCM_FORMAT_S32_LE,
-	.tdm_channels = 3,
 	.tdm_hw_vote = true,
 };
 

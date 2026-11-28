@@ -2,6 +2,7 @@
 // Copyright (c) 2020, Linaro Limited
 
 #include <linux/cleanup.h>
+#include <linux/of.h>
 #include <sound/soc.h>
 #include <sound/soc-dapm.h>
 #include <sound/pcm.h>
@@ -932,6 +933,15 @@ static int audioreach_widget_load_buffer(struct snd_soc_component *component,
 		 * use the Audio IF tokens.
 		 */
 		audioreach_widget_i2s_module_load(mod, mod_array);
+		/* Older Marble topologies only describe the TDM interface and lane. */
+		if (mod->module_id == MODULE_ID_TDM_SINK &&
+		    mod->hw_interface_idx == TDM_INTF_TYPE_TERTIARY &&
+		    of_machine_is_compatible("xiaomi,marble")) {
+			mod->sync_src = TDM_SYNC_SRC_INTERNAL;
+			mod->ctrl_data_out_enable = TDM_CTRL_DATA_OE_ENABLE;
+			mod->sync_mode = TDM_SHORT_SYNC_BIT_MODE;
+			mod->ctrl_sync_data_delay = TDM_DATA_DELAY_1_BCLK_CYCLE;
+		}
 		ret = audioreach_widget_audio_if_module_load(mod, mod_array);
 		if (ret)
 			return ret;

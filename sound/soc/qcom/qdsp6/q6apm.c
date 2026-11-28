@@ -471,30 +471,7 @@ EXPORT_SYMBOL_GPL(q6apm_set_real_module_id);
 
 int q6apm_graph_media_format_pcm(struct q6apm_graph *graph, struct audioreach_module_config *cfg)
 {
-	struct audioreach_graph_info *info = graph->info;
-	struct audioreach_sub_graph *sgs;
-	struct audioreach_container *container;
-	struct audioreach_module *module;
-	int ret;
-
-	list_for_each_entry(sgs, &info->sg_list, node) {
-		list_for_each_entry(container, &sgs->container_list, node) {
-			list_for_each_entry(module, &container->modules_list, node) {
-				if ((module->module_id == MODULE_ID_WR_SHARED_MEM_EP) ||
-					(module->module_id == MODULE_ID_RD_SHARED_MEM_EP) ||
-					(module->module_id == MODULE_ID_SH_MEM_PULL_MODE) ||
-					(module->module_id == MODULE_ID_SH_MEM_PUSH_MODE))
-					continue;
-
-				ret = audioreach_set_media_format(graph, module, cfg);
-				if (ret)
-					return ret;
-			}
-		}
-	}
-
-	return 0;
-
+	return q6apm_graph_set_pcm_formats(graph, cfg, NULL, 0);
 }
 EXPORT_SYMBOL_GPL(q6apm_graph_media_format_pcm);
 
