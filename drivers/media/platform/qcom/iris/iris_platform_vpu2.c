@@ -167,7 +167,7 @@ const struct iris_platform_data sm8250_data = {
 static const char * const sm8450_opp_pd_table[] = { "mxc", "mmcx" };
 
 const struct iris_platform_data sm8450_data = {
-	.firmware_desc_gen2 = &iris_vpu20_4v_gen2_desc,
+	.firmware_desc = &iris_vpu20_4v_gen2_desc,
 	.vpu_ops = &iris_vpu2_ops,
 	.icc_tbl = iris_icc_info_vpu2,
 	.icc_tbl_size = ARRAY_SIZE(iris_icc_info_vpu2),
