@@ -232,6 +232,85 @@ static int q6apm_lpass_dai_trigger(struct snd_pcm_substream *substream, int cmd,
 	return ret;
 }
 
+static int marble_set_speaker_matrix(struct q6apm_graph *graph, u32 mfc_iid)
+{
+	/* AudioReach chmixer_common_api.h: output rows, input columns, Q14. */
+	static const struct {
+		u32 num_tables;
+		u16 num_outputs, num_inputs;
+		u16 output_map[3], input_map[2];
+		u16 weight[3][2];
+		u16 padding;
+	} matrix = {
+		.num_tables = 1,
+		.num_outputs = 3,
+		.num_inputs = 2,
+		.output_map = { PCM_CHANNEL_FL, PCM_CHANNEL_FR, PCM_CHANNEL_FC },
+		.input_map = { PCM_CHANNEL_FL, PCM_CHANNEL_FR },
+		.weight = { { 1 << 14, 0 }, { 0, 1 << 14 }, { 0, 0 } },
+	};
+	struct gpr_pkt *pkt __free(kfree) = NULL;
+	struct apm_module_param_data *param;
+
+	pkt = audioreach_alloc_cmd_pkt(sizeof(*param) + sizeof(matrix), APM_CMD_SET_CFG,
+				      0, graph->port->id, APM_MODULE_INSTANCE_ID);
+	if (IS_ERR(pkt))
+		return PTR_ERR(pkt);
+
+	param = (void *)pkt + GPR_HDR_SIZE + APM_CMD_HDR_SIZE;
+	param->module_instance_id = mfc_iid;
+	param->param_id = PARAM_ID_CHMIXER_COEFF;
+	param->param_size = sizeof(matrix);
+	memcpy(param + 1, &matrix, sizeof(matrix));
+
+	return audioreach_graph_send_cmd_sync(graph, pkt, 0);
+}
+
+static int marble_speaker_media_format(struct q6apm_graph *graph,
+				      const struct audioreach_module_config *stereo)
+{
+	struct audioreach_module_config tdm = *stereo;
+	struct audioreach_module *module, *dst, *mfc = NULL, *sink = NULL;
+	struct q6apm_module_format overrides[2];
+	int id, i, ret;
+
+	/*
+	 * The upper AW88263S also reads slot 2 for ultrasound, even when
+	 * normal audio is muted. Drive that slot with zeros during playback.
+	 * Only the final converter and its TDM endpoint need three channels.
+	 */
+	if (tdm.nslots_per_frame < 3)
+		return -EINVAL;
+	idr_for_each_entry(&graph->apm->modules_idr, module, id) {
+		if (module->module_id != MODULE_ID_MFC ||
+		    module->container->sub_graph->info != graph->info)
+			continue;
+		for (i = 0; i < module->num_connections; i++) {
+			dst = idr_find(&graph->apm->modules_idr, module->dst_mod_inst_id[i]);
+			if (dst && dst->module_id == MODULE_ID_TDM_SINK &&
+			    dst->container->sub_graph->info == graph->info &&
+			    dst->hw_interface_idx == TDM_INTF_TYPE_TERTIARY) {
+				mfc = module;
+				sink = dst;
+			}
+		}
+	}
+	if (!mfc) {
+		dev_err(graph->dev, "speaker TDM endpoint has no input format converter\n");
+		return -ENODEV;
+	}
+	ret = marble_set_speaker_matrix(graph, mfc->instance_id);
+	if (ret)
+		return ret;
+
+	tdm.num_channels = 3;
+	tdm.channel_map[2] = PCM_CHANNEL_FC;
+	tdm.slot_mask = GENMASK(2, 0);
+	overrides[0] = (struct q6apm_module_format){ mfc, &tdm };
+	overrides[1] = (struct q6apm_module_format){ sink, &tdm };
+	return q6apm_graph_set_pcm_formats(graph, stereo, overrides, ARRAY_SIZE(overrides));
+}
+
 static int q6apm_lpass_dai_prepare(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
 {
 	struct q6apm_lpass_dai_data *dai_data = dev_get_drvdata(dai->dev);
@@ -264,7 +343,12 @@ static int q6apm_lpass_dai_prepare(struct snd_pcm_substream *substream, struct s
 	}
 
 	cfg->direction = substream->stream;
-	rc = q6apm_graph_media_format_pcm(dai_data->graph[dai->id], cfg);
+	if (dai->id == TERTIARY_TDM_RX_0 && cfg->num_channels == 2 &&
+	    substream->stream == SNDRV_PCM_STREAM_PLAYBACK &&
+	    of_machine_is_compatible("xiaomi,marble"))
+		rc = marble_speaker_media_format(dai_data->graph[dai->id], cfg);
+	else
+		rc = q6apm_graph_media_format_pcm(dai_data->graph[dai->id], cfg);
 	if (rc) {
 		dev_err(dai->dev, "Failed to set media format %d\n", rc);
 		goto err;
@@ -313,6 +397,9 @@ static int q6i2s_dai_startup(struct snd_pcm_substream *substream, struct snd_soc
 static void q6i2s_lpass_dai_shutdown(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
 {
 	struct q6apm_lpass_dai_data *dai_data = dev_get_drvdata(dai->dev);
+
+	if (q6apm_voice_backend_link(snd_soc_substream_to_rtd(substream)))
+		return;
 
 	q6apm_lpass_dai_shutdown(substream, dai);
 	q6apm_lpass_dai_disable_clocks(dai_data, dai->id);
@@ -553,6 +640,23 @@ static int q6apm_lpass_dai_dev_probe(struct platform_device *pdev)
 	cfg.q6hdmi_ops = &q6hdmi_ops;
 	cfg.q6tdm_ops = &q6tdm_ops;
 	dais = q6dsp_audio_ports_set_config(dev, &cfg, &num_dais);
+
+	/* The common table is shared: extend only marble's RX0 instance. */
+	if (of_machine_is_compatible("xiaomi,marble")) {
+		int i;
+
+		dais = devm_kmemdup(dev, dais, sizeof(*dais) * num_dais,
+				    GFP_KERNEL);
+		if (!dais)
+			return -ENOMEM;
+		for (i = 0; i < num_dais; i++) {
+			if (dais[i].id != RX_CODEC_DMA_RX_0)
+				continue;
+			dais[i].playback.rates |= SNDRV_PCM_RATE_96000 |
+						  SNDRV_PCM_RATE_192000;
+			dais[i].playback.rate_max = 192000;
+		}
+	}
 
 	return devm_snd_soc_register_component(dev, &q6apm_lpass_dai_component, dais, num_dais);
 }

@@ -559,6 +559,7 @@ enum aw88261_id {
 };
 
 /* AW88263S specific controls (chip id 0x2032) */
+#define AW_PID_2032_ULS_MODE			BIT(15)
 #define AW_PID_2032_HMUTE_START_BIT		(4)
 #define AW_PID_2032_HMUTE_BITS_LEN		(1)
 #define AW_PID_2032_HMUTE_MASK \
@@ -632,6 +633,7 @@ struct aw88261 {
 	int frcset_en;
 	unsigned int mute_st;
 	unsigned int amppd_st;
+	unsigned int profile_uls_mode;
 
 	unsigned int sr_value;
 	unsigned int cco_mux_value;
