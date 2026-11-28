@@ -94,11 +94,14 @@ static const char * const s5k3p9_supply_names[] = {
 
 static const char * const s5k3p9_test_pattern_menu[] = {
 	"Disabled",
+	"Color Bars",
 	"Solid Colour",
-	"Colour Bars",
 	"Fade To Grey Colour Bars",
 	"PN9",
 };
+
+/* Preserve the userspace menu index for color bars. */
+static const u16 s5k3p9_test_pattern_values[] = { 0, 2, 1, 3, 4 };
 
 static const struct cci_reg_sequence s5k3p9_reset_regs[] = {
 	{ CCI_REG16(0x6028), 0x4000 },
@@ -606,7 +609,8 @@ static int s5k3p9_set_ctrl(struct v4l2_ctrl *ctrl)
 			  S5K3P9_HEIGHT + ctrl->val, &ret);
 		break;
 	case V4L2_CID_TEST_PATTERN:
-		cci_write(s5k3p9->regmap, S5K3P9_REG_TEST_PATTERN, ctrl->val, &ret);
+		cci_write(s5k3p9->regmap, S5K3P9_REG_TEST_PATTERN,
+			  s5k3p9_test_pattern_values[ctrl->val], &ret);
 		break;
 	default:
 		ret = -EINVAL;
