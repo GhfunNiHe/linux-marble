@@ -548,6 +548,7 @@ struct param_id_i2s_intf_cfg {
 } __packed;
 
 #define PARAM_ID_TDM_INTF_CFG			0x0800101B
+#define TDM_INTF_TYPE_TERTIARY			2
 struct param_id_tdm_intf_cfg {
 	uint32_t lpaif_type;
 	uint32_t intf_idx;
@@ -777,6 +778,7 @@ struct param_id_sal_limiter_enable {
 } __packed;
 
 #define PARAM_ID_MFC_OUTPUT_MEDIA_FORMAT	0x08001024
+#define PARAM_ID_CHMIXER_COEFF			0x0800101f
 #define PARAM_ID_EARLY_EOS_DELAY		0x0800114C
 #define EARLY_EOS_DELAY_MS			150
 
