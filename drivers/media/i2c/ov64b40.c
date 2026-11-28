@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * OmniVision OV64B40 image sensor driver
+ * OmniVision OV64B40 image sensor driver by dianqk <dianqk@dianqk.net>
  *
  * One fixed mode: 4624x3472 RAW10 (2x2 binned), about 30 fps, three
  * C-PHY trios at 1.684 Gsps from a 19.2 MHz MCLK. The register tables are
@@ -2314,13 +2314,16 @@ static int ov64b40_enable_streams(struct v4l2_subdev *sd,
 
 	ret = cci_write(ov64b40->regmap, OV64B40_REG_MODE_SELECT,
 			OV64B40_MODE_STREAMING, NULL);
-	if (!ret)
-		ret = cci_multi_reg_write(ov64b40->regmap,
-					  ov64b40_post_stream_regs,
-					  ARRAY_SIZE(ov64b40_post_stream_regs),
-					  NULL);
 	if (ret)
 		goto err_rpm_put;
+
+	ret = cci_multi_reg_write(ov64b40->regmap, ov64b40_post_stream_regs,
+				  ARRAY_SIZE(ov64b40_post_stream_regs), NULL);
+	if (ret) {
+		cci_write(ov64b40->regmap, OV64B40_REG_MODE_SELECT,
+			  OV64B40_MODE_STANDBY, NULL);
+		goto err_rpm_put;
+	}
 
 	return 0;
 
@@ -2330,6 +2333,7 @@ err_rpm_put:
 	pm_runtime_put_autosuspend(ov64b40->dev);
 	return ret;
 }
+
 static int ov64b40_disable_streams(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_state *state, u32 pad,
 				  u64 streams_mask)
@@ -2693,4 +2697,5 @@ static struct i2c_driver ov64b40_driver = {
 module_i2c_driver(ov64b40_driver);
 
 MODULE_DESCRIPTION("OmniVision OV64B40 image sensor driver");
+MODULE_AUTHOR("dianqk <dianqk@dianqk.net>");
 MODULE_LICENSE("GPL");
