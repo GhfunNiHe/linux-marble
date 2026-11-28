@@ -28,9 +28,9 @@
 #define GC02M1_REG_EXPOSURE		CCI_REG16(0x03)
 #define GC02M1_REG_FRAME_LENGTH		CCI_REG16(0x41)
 #define GC02M1_REG_ANALOG_GAIN		CCI_REG8(0xb6)
-#define GC02M1_REG_PRE_GAIN		CCI_REG16(0xb1)
 #define GC02M1_REG_FLIP			CCI_REG8(0x17)
-#define GC02M1_FLIP			0x83
+#define GC02M1_ORIENTATION_NORMAL	0x80
+#define GC02M1_MBUS_CODE		MEDIA_BUS_FMT_SRGGB10_1X10
 #define GC02M1_REG_MIPI_CTRL		CCI_REG8(0x3e)
 #define GC02M1_MIPI_STREAMING		0x90
 #define GC02M1_MIPI_STANDBY		0x00
@@ -58,26 +58,12 @@
 #define GC02M1_EXPOSURE_MIN		4
 #define GC02M1_EXPOSURE_DEFAULT		1000
 
-/* Total gain in 1/1024 units: an analogue step and a digital pre-gain. */
-#define GC02M1_GAIN_MIN			1024
-#define GC02M1_GAIN_MAX			(12 * 1024)
-#define GC02M1_GAIN_DEFAULT		1024
+#define GC02M1_ANA_GAIN_MAX		15
 
 /* In power-up order; powered down in reverse. */
 static const char * const gc02m1_supply_names[] = {
 	"dovdd",	/* Digital I/O (1.8 V) */
 	"avdd",		/* Analogue (2.8 V) */
-};
-
-/*
- * Analogue gain steps (gain in 1/1024, register value), from the Rockchip
- * GC02M1 driver.
- */
-static const u16 gc02m1_again_steps[][2] = {
-	{ 1024, 0 }, { 1536, 1 }, { 2035, 2 }, { 2519, 3 },
-	{ 3165, 4 }, { 3626, 5 }, { 4147, 6 }, { 4593, 7 },
-	{ 5095, 8 }, { 5697, 9 }, { 6270, 10 }, { 6714, 11 },
-	{ 7210, 12 }, { 7686, 13 }, { 8214, 14 }, { 10337, 15 },
 };
 
 static const struct cci_reg_sequence gc02m1_init_regs[] = {
@@ -117,7 +103,7 @@ static const struct cci_reg_sequence gc02m1_init_regs[] = {
 	{ CCI_REG8(0x0a), 0x02 },
 	{ CCI_REG8(0x0d), 0x04 },
 	{ CCI_REG8(0x0e), 0xbc },
-	{ CCI_REG8(0x17), 0x83 },
+	{ GC02M1_REG_FLIP, GC02M1_ORIENTATION_NORMAL },
 	{ CCI_REG8(0x19), 0x04 },
 	{ CCI_REG8(0x24), 0x00 },
 	{ CCI_REG8(0x56), 0x20 },
@@ -305,23 +291,6 @@ static inline struct gc02m1 *to_gc02m1(struct v4l2_subdev *sd)
 	return container_of(sd, struct gc02m1, sd);
 }
 
-static void gc02m1_write_gain(struct gc02m1 *gc02m1, u32 gain, int *err)
-{
-	unsigned int i;
-	u32 pre;
-
-	for (i = ARRAY_SIZE(gc02m1_again_steps) - 1; i > 0; i--)
-		if (gain >= gc02m1_again_steps[i][0])
-			break;
-
-	/* The remainder as a digital pre-gain, 1024 = 1x. */
-	pre = gain * 1024 / gc02m1_again_steps[i][0];
-
-	cci_write(gc02m1->regmap, GC02M1_REG_ANALOG_GAIN,
-		  gc02m1_again_steps[i][1], err);
-	cci_write(gc02m1->regmap, GC02M1_REG_PRE_GAIN, pre, err);
-}
-
 static int gc02m1_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct gc02m1 *gc02m1 = container_of(ctrl->handler, struct gc02m1, ctrls);
@@ -349,7 +318,7 @@ static int gc02m1_set_ctrl(struct v4l2_ctrl *ctrl)
 		cci_write(gc02m1->regmap, GC02M1_REG_EXPOSURE, ctrl->val, &ret);
 		break;
 	case V4L2_CID_ANALOGUE_GAIN:
-		gc02m1_write_gain(gc02m1, ctrl->val, &ret);
+		cci_write(gc02m1->regmap, GC02M1_REG_ANALOG_GAIN, ctrl->val, &ret);
 		break;
 	case V4L2_CID_VBLANK:
 		cci_write(gc02m1->regmap, GC02M1_REG_FRAME_LENGTH,
@@ -412,8 +381,7 @@ static int gc02m1_init_controls(struct gc02m1 *gc02m1)
 					     1, GC02M1_EXPOSURE_DEFAULT);
 
 	v4l2_ctrl_new_std(hdl, &gc02m1_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
-			  GC02M1_GAIN_MIN, GC02M1_GAIN_MAX, 1,
-			  GC02M1_GAIN_DEFAULT);
+			  0, GC02M1_ANA_GAIN_MAX, 1, 0);
 
 	v4l2_ctrl_new_fwnode_properties(hdl, &gc02m1_ctrl_ops, &props);
 
@@ -476,7 +444,6 @@ static int gc02m1_enable_streams(struct v4l2_subdev *sd,
 		goto err_rpm_put;
 
 	cci_write(gc02m1->regmap, GC02M1_REG_PAGE, 0, &ret);
-	cci_write(gc02m1->regmap, GC02M1_REG_FLIP, GC02M1_FLIP, &ret);
 	cci_write(gc02m1->regmap, GC02M1_REG_MIPI_CTRL, GC02M1_MIPI_STREAMING,
 		  &ret);
 	if (ret)
@@ -511,7 +478,7 @@ static void gc02m1_fill_format(struct v4l2_mbus_framefmt *fmt)
 {
 	fmt->width = GC02M1_WIDTH;
 	fmt->height = GC02M1_HEIGHT;
-	fmt->code = MEDIA_BUS_FMT_SBGGR10_1X10;
+	fmt->code = GC02M1_MBUS_CODE;
 	fmt->field = V4L2_FIELD_NONE;
 	fmt->colorspace = V4L2_COLORSPACE_RAW;
 	fmt->ycbcr_enc = V4L2_YCBCR_ENC_601;
@@ -526,7 +493,7 @@ static int gc02m1_enum_mbus_code(struct v4l2_subdev *sd,
 	if (code->index)
 		return -EINVAL;
 
-	code->code = MEDIA_BUS_FMT_SBGGR10_1X10;
+	code->code = GC02M1_MBUS_CODE;
 
 	return 0;
 }
@@ -535,7 +502,7 @@ static int gc02m1_enum_frame_size(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_state *state,
 				  struct v4l2_subdev_frame_size_enum *fse)
 {
-	if (fse->index || fse->code != MEDIA_BUS_FMT_SBGGR10_1X10)
+	if (fse->index || fse->code != GC02M1_MBUS_CODE)
 		return -EINVAL;
 
 	fse->min_width = GC02M1_WIDTH;
