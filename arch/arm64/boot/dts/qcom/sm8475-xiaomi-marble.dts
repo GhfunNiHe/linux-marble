@@ -274,7 +274,8 @@
 		qcom,micbias3-microvolt = <2750000>;
 		qcom,micbias4-microvolt = <2750000>;
 		qcom,mbhc-buttons-vthreshold-microvolt = <75000 150000 237000 500000 500000 500000 500000 500000>;
-		qcom,mbhc-headset-vthreshold-microvolt = <1700000>;
+		/* Scale the detection threshold to the 2.75 V mic bias. */
+		qcom,mbhc-headset-vthreshold-microvolt = <2600000>;
 		qcom,mbhc-headphone-vthreshold-microvolt = <50000>;
 		qcom,rx-device = <&wcd_rx>;
 		qcom,tx-device = <&wcd_tx>;
@@ -1326,15 +1327,35 @@
 		 <&q6prmcc LPASS_HW_DCODEC_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
 	clock-names = "tdm-vote", "tdm-bclk", "tdm-dcodec-vote";
 
-	/* Analog mics on the WCD9385; ADCs feed the TX macro over SoundWire */
-	audio-routing = "AMIC1", "MIC BIAS1",
+	/* WCD9385 headphones and analog mics use the RX/TX SoundWire macros. */
+	audio-routing = "IN1_HPHL", "HPHL_OUT",
+			"IN2_HPHR", "HPHR_OUT",
+			"AMIC1", "MIC BIAS1",
 			"AMIC2", "MIC BIAS2",
 			"AMIC3", "MIC BIAS3",
 			"AMIC4", "MIC BIAS3",
+			"AMIC5", "MIC BIAS4",
+			"AMIC5", "MIC BIAS3",
 			"TX SWR_INPUT0", "ADC1_OUTPUT",
 			"TX SWR_INPUT1", "ADC2_OUTPUT",
-			"TX SWR_INPUT0", "ADC3_OUTPUT",
-			"TX SWR_INPUT1", "ADC4_OUTPUT";
+			"TX SWR_INPUT4", "ADC3_OUTPUT",
+			"TX SWR_INPUT5", "ADC4_OUTPUT";
+
+	wcd-playback-dai-link {
+		link-name = "WCD Playback";
+
+		cpu {
+			sound-dai = <&q6apmbedai RX_CODEC_DMA_RX_0>;
+		};
+
+		codec {
+			sound-dai = <&wcd938x 0>, <&swr1 0>, <&rxmacro 0>;
+		};
+
+		platform {
+			sound-dai = <&q6apm>;
+		};
+	};
 
 	wcd-capture-dai-link {
 		link-name = "WCD Capture";
@@ -1403,7 +1424,8 @@
 	wcd_tx: codec@0,3 {
 		compatible = "sdw20217010d00";
 		reg = <0 3>;
-		qcom,tx-port-mapping = <1 1 2 3>;
+		/* Put the two analog ADC ports on separate SoundWire ports. */
+		qcom,tx-port-mapping = <1 2 2 3>;
 	};
 };
 
