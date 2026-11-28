@@ -929,8 +929,6 @@ static int apm_probe(gpr_device_t *gdev)
 	if (!apm)
 		return -ENOMEM;
 
-	dev_set_drvdata(dev, apm);
-
 	mutex_init(&apm->lock);
 	mutex_init(&apm->graph_lock);
 	apm->dev = dev;
@@ -945,6 +943,7 @@ static int apm_probe(gpr_device_t *gdev)
 
 	idr_init(&apm->modules_idr);
 
+	dev_set_drvdata(dev, apm);
 	g_apm = apm;
 
 	q6apm_get_apm_state(apm);
@@ -964,6 +963,7 @@ static int apm_probe(gpr_device_t *gdev)
 
 static void apm_remove(gpr_device_t *gdev)
 {
+	g_apm = NULL;
 	of_platform_depopulate(&gdev->dev);
 	snd_soc_unregister_component(&gdev->dev);
 }
@@ -989,7 +989,8 @@ static int apm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
 	int graph_id, is_pos_buf;
 
 	if (!apm)
-		return -ENODEV;
+		return 0;
+
 	result = data->payload;
 
 	switch (hdr->opcode) {
