@@ -124,7 +124,7 @@ static void q6apm_dai_retain_dma(struct device *dev,
 
 static const struct snd_pcm_hardware q6apm_voice_hardware = {
 	.info = SNDRV_PCM_INFO_INTERLEAVED,
-	.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S32_LE,
+	.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE | SNDRV_PCM_FMTBIT_S32_LE,
 	.rates = SNDRV_PCM_RATE_48000 | SNDRV_PCM_RATE_96000,
 	.rate_min = 48000,
 	.rate_max = 96000,
