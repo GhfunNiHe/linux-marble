@@ -13,6 +13,7 @@
 #include "q6apm-hostless.h"
 #include "q6apm-voice.h"
 #include "q6apm-voice-backend.h"
+#include "q6apm-voice-headphones.h"
 
 #define VOICE_GRAPH_MAGIC 0x504f564d /* MVOP */
 #define VOICE_MAX_SUBGRAPHS 8
@@ -62,7 +63,9 @@ struct q6apm_voice {
 	const struct firmware *firmware;
 	struct q6apm_voice_graph graphs[2];
 	struct q6apm_voice_command commands[VOICE_SESSION_MAX_COMMANDS];
-	struct q6apm_voice_control controls[2];
+	struct q6apm_voice_control controls[3];
+	enum q6apm_voice_route route;
+	u8 *headphone_payloads[VOICE_SESSION_MAX_COMMANDS + 1];
 	u32 num_commands;
 	bool pinned;
 	bool card_pinned;
@@ -454,6 +457,61 @@ static int q6apm_voice_parse_session(struct q6apm_voice *voice)
 	return 0;
 }
 
+static int q6apm_voice_prepare_headphones(struct q6apm_voice *voice)
+{
+	struct q6apm_voice_graph *rx = &voice->graphs[0];
+	size_t rx_size = rx->size;
+	u32 i, count = 0;
+	int ret;
+
+	ret = q6apm_voice_headphones_profile(voice->firmware->data, voice->firmware->size);
+	if (ret) {
+		dev_err(voice->component->dev, "unsupported voice profile for headphone route\n");
+		return ret;
+	}
+	ret = q6apm_voice_headphones_payload(rx->payload, rx_size, true,
+					   &voice->headphone_payloads[0], &rx->size);
+	if (ret) {
+		dev_err(voice->component->dev, "headphone RX graph adaptation failed: %d (%zu bytes)\n",
+			ret, rx_size);
+		return ret;
+	}
+	/* Subgraph ownership is unchanged; adapt only RX module wiring/settings. */
+	rx->payload = voice->headphone_payloads[0];
+	for (i = 0; i < voice->num_commands; i++) {
+		struct q6apm_voice_command command = voice->commands[i];
+		u8 **payload = &voice->headphone_payloads[i + 1];
+
+		if (!command.graph && command.type == VOICE_SET) {
+			size_t size = command.size;
+
+			ret = q6apm_voice_headphones_payload(command.data, command.size, false,
+						   payload, &command.size);
+			if (ret) {
+				dev_err(voice->component->dev,
+					"headphone RX command %u adaptation failed: %d (%zu bytes)\n",
+					command.sequence, ret, size);
+				return ret;
+			}
+			command.data = *payload;
+			if (!command.size)
+				continue;
+			ret = q6apm_voice_validate_set(rx, command.destination,
+						     command.data, command.size);
+			if (ret) {
+				dev_err(voice->component->dev,
+					"headphone RX command %u destination %#x validation failed: %d\n",
+					command.sequence, command.destination, ret);
+				return ret;
+			}
+		}
+		/* TX and persistent calibration continue to reference the original file. */
+		voice->commands[count++] = command;
+	}
+	voice->num_commands = count;
+	return 0;
+}
+
 bool q6apm_voice_pcm_allowed(struct q6apm_voice *voice)
 {
 	if (!voice)
@@ -502,6 +560,10 @@ static int q6apm_voice_cleanup(struct q6apm_voice *voice)
 		if (ret)
 			return ret;
 		voice->graphs[i].session = NULL;
+	}
+	for (i = 0; i < ARRAY_SIZE(voice->headphone_payloads); i++) {
+		kfree(voice->headphone_payloads[i]);
+		voice->headphone_payloads[i] = NULL;
 	}
 	release_firmware(voice->firmware);
 	voice->firmware = NULL;
@@ -626,8 +688,16 @@ static int q6apm_voice_call_put(struct q6apm_voice *voice, bool requested)
 		if (ret)
 			return ret;
 		ret = q6apm_voice_parse_session(voice);
-		if (ret)
+		if (ret) {
+			dev_err(component->dev, "voice profile parsing failed: %d (route %u)\n",
+				ret, voice->route);
 			goto out;
+		}
+		if (voice->route == Q6APM_VOICE_ROUTE_HEADPHONES) {
+			ret = q6apm_voice_prepare_headphones(voice);
+			if (ret)
+				goto out;
+		}
 		ret = q6apm_hostless_claim(component->dev, voice);
 		if (ret)
 			goto out;
@@ -648,9 +718,12 @@ static int q6apm_voice_call_put(struct q6apm_voice *voice, bool requested)
 	/* ASoC takes pcm_mutex itself; no session lock may be held across its calls. */
 	WRITE_ONCE(voice->backend_task, current);
 	for (i = 0; i < 2; i++) {
-		ret = q6apm_voice_backend_open(component, i, &voice->backends[i]);
-		if (ret)
+		ret = q6apm_voice_backend_open(component, i, voice->route, &voice->backends[i]);
+		if (ret) {
+			dev_err(component->dev, "voice %s backend open failed: %d (route %u)\n",
+				i ? "TX" : "RX", ret, voice->route);
 			break;
+		}
 	}
 	WRITE_ONCE(voice->backend_task, NULL);
 	if (ret)
@@ -751,9 +824,51 @@ static int q6apm_voice_put(struct snd_kcontrol *control, struct snd_ctl_elem_val
 	return q6apm_voice_call_put(voice, requested);
 }
 
+static int q6apm_voice_route_info(struct snd_kcontrol *control,
+				struct snd_ctl_elem_info *info)
+{
+	static const char * const names[] = { "Handset", "Headphones" };
+
+	return snd_ctl_enum_info(info, 1, ARRAY_SIZE(names), names);
+}
+
+static int q6apm_voice_route_get(struct snd_kcontrol *control,
+			       struct snd_ctl_elem_value *value)
+{
+	const struct q6apm_voice_control *request = (void *)control->private_value;
+	struct q6apm_voice *voice = request->voice;
+
+	guard(mutex)(&voice->lock);
+	value->value.enumerated.item[0] = voice->route;
+	return 0;
+}
+
+static int q6apm_voice_route_put(struct snd_kcontrol *control,
+			       struct snd_ctl_elem_value *value)
+{
+	const struct q6apm_voice_control *request = (void *)control->private_value;
+	struct q6apm_voice *voice = request->voice;
+	unsigned int route = value->value.enumerated.item[0];
+
+	if (route >= Q6APM_VOICE_ROUTE_COUNT)
+		return -EINVAL;
+	/* A route write must not wait for an in-flight DSP START or STOP. */
+	scoped_guard(mutex_try, &voice->operation_lock) {
+		guard(mutex)(&voice->lock);
+		if (voice->route == route)
+			return 0;
+		/* UCM must finish STOP before changing physical routing. */
+		if (voice->pinned || voice->ucm_pinned || READ_ONCE(voice->ucm_requested))
+			return -EBUSY;
+		voice->route = route;
+		return 1;
+	}
+	return -EBUSY;
+}
+
 struct q6apm_voice *q6apm_voice_create(struct snd_soc_component *component)
 {
-	struct snd_kcontrol_new controls[2] = { {
+	struct snd_kcontrol_new controls[3] = { {
 		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
 		.name = "Voice Call Switch",
 		.info = snd_ctl_boolean_mono_info,
@@ -765,6 +880,12 @@ struct q6apm_voice *q6apm_voice_create(struct snd_soc_component *component)
 		.info = snd_ctl_boolean_mono_info,
 		.get = q6apm_voice_get,
 		.put = q6apm_voice_put,
+	}, {
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "Voice Call Route",
+		.info = q6apm_voice_route_info,
+		.get = q6apm_voice_route_get,
+		.put = q6apm_voice_route_put,
 	} };
 	struct q6apm_voice *voice;
 	u32 i;
