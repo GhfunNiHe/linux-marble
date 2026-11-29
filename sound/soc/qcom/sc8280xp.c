@@ -282,7 +282,11 @@ static int sc8280xp_add_voice_links(struct snd_soc_card *card)
 	static const struct snd_soc_dapm_route voice_routes[] = {
 		{ "AMIC5", NULL, "MIC BIAS3" },
 	};
-	struct snd_soc_dai_link *links, *rx = NULL, *tx = NULL;
+	static const char * const names[] = {
+		Q6APM_VOICE_RX_LINK, Q6APM_VOICE_TX_LINK, Q6APM_VOICE_HEADPHONES_LINK,
+	};
+	static const int pcm_ids[] = { 14, 15, 12 };
+	struct snd_soc_dai_link *links, *backends[3] = { };
 	struct snd_soc_dai_link_component *platform;
 	struct device_node *dais;
 	int i, ret, count = card->num_links;
@@ -293,43 +297,45 @@ static int sc8280xp_add_voice_links(struct snd_soc_card *card)
 		struct snd_soc_dai_link *link = &card->dai_link[i];
 
 		if (link->no_pcm && link->id == TERTIARY_TDM_RX_0)
-			rx = link;
+			backends[0] = link;
 		else if (link->no_pcm && link->id == TX_CODEC_DMA_TX_3)
-			tx = link;
+			backends[1] = link;
+		else if (link->no_pcm && link->id == RX_CODEC_DMA_RX_0)
+			backends[2] = link;
 	}
-	if (!rx || !tx)
+	if (!backends[0] || !backends[1] || !backends[2])
 		return -EINVAL;
-	links = devm_kcalloc(card->dev, count + 2, sizeof(*links), GFP_KERNEL);
-	platform = devm_kcalloc(card->dev, 2, sizeof(*platform), GFP_KERNEL);
+	links = devm_kcalloc(card->dev, count + ARRAY_SIZE(backends), sizeof(*links), GFP_KERNEL);
+	platform = devm_kcalloc(card->dev, ARRAY_SIZE(backends), sizeof(*platform), GFP_KERNEL);
 	if (!links || !platform)
 		return -ENOMEM;
 	/* Frontends are loaded from topology, so no FE exists in the DT link array. */
-	dais = of_get_compatible_child(rx->platforms[0].of_node, "qcom,q6apm-dais");
+	dais = of_get_compatible_child(backends[0]->platforms[0].of_node, "qcom,q6apm-dais");
 	if (!dais)
 		return -ENODEV;
 	ret = devm_add_action_or_reset(card->dev, sc8280xp_put_voice_node, dais);
 	if (ret)
 		return ret;
 	memcpy(links, card->dai_link, count * sizeof(*links));
-	for (i = 0; i < 2; i++) {
+	for (i = 0; i < ARRAY_SIZE(backends); i++) {
 		struct snd_soc_dai_link *link = &links[count + i];
 
-		*link = i ? *tx : *rx;
+		*link = *backends[i];
 		platform[i].of_node = dais;
 		link->platforms = &platform[i];
 		link->num_platforms = 1;
-		link->name = i ? Q6APM_VOICE_TX_LINK : Q6APM_VOICE_RX_LINK;
+		link->name = names[i];
 		link->stream_name = link->name;
-		/* Leave topology PCM IDs 0..2 and BE base 16 untouched. */
-		link->id = 14 + i;
+		/* Keep topology PCMs 0..2, policy PCM 13 and BE base 16 untouched. */
+		link->id = pcm_ids[i];
 		link->no_pcm = 0;
 		link->dynamic = 0;
-		link->playback_only = !i;
-		link->capture_only = i;
+		link->playback_only = i != 1;
+		link->capture_only = i == 1;
 		link->be_hw_params_fixup = NULL;
 	}
 	card->dai_link = links;
-	card->num_links = count + 2;
+	card->num_links = count + ARRAY_SIZE(backends);
 	if (card->num_dapm_routes > 0 && card->dapm_routes) {
 		struct snd_soc_dapm_route *new_routes;
 		int new_count = card->num_dapm_routes + ARRAY_SIZE(voice_routes);
