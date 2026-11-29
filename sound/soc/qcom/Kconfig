@@ -111,6 +111,7 @@ config SND_SOC_QDSP6_ASM_DAI
 
 config SND_SOC_QDSP6_APM_DAI
 	tristate
+	select CRYPTO_LIB_SHA256
 	select SND_SOC_COMPRESS
 	select QCOM_SCM
 
