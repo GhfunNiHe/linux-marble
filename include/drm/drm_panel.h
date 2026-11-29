@@ -34,11 +34,13 @@ struct backlight_device;
 struct dentry;
 struct device_node;
 struct drm_connector;
+struct drm_display_mode;
 struct drm_panel_follower;
 struct drm_panel;
 struct display_timing;
 
 enum drm_panel_orientation;
+enum drm_mode_status;
 
 /**
  * struct drm_panel_funcs - perform operations on a given panel
@@ -144,6 +146,24 @@ struct drm_panel_funcs {
 	 * Allows panels to create panels-specific debugfs files.
 	 */
 	void (*debugfs_init)(struct drm_panel *panel, struct dentry *root);
+
+	/**
+	 * @mode_valid:
+	 *
+	 * Optional check for modes the panel can display.
+	 */
+	enum drm_mode_status (*mode_valid)(struct drm_panel *panel,
+					   const struct drm_display_mode *mode);
+
+	/**
+	 * @enable_for_mode:
+	 *
+	 * Variant of @enable for panels that need the selected mode before
+	 * turning on the backlight. Callers without a mode pass NULL to
+	 * select the panel's default.
+	 */
+	int (*enable_for_mode)(struct drm_panel *panel,
+			       const struct drm_display_mode *mode);
 };
 
 struct drm_panel_follower_funcs {
@@ -331,6 +351,8 @@ void drm_panel_prepare(struct drm_panel *panel);
 void drm_panel_unprepare(struct drm_panel *panel);
 
 void drm_panel_enable(struct drm_panel *panel);
+void drm_panel_enable_for_mode(struct drm_panel *panel,
+			       const struct drm_display_mode *mode);
 void drm_panel_disable(struct drm_panel *panel);
 
 int drm_panel_get_modes(struct drm_panel *panel, struct drm_connector *connector);

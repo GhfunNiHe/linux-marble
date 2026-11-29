@@ -15,10 +15,10 @@
 
 #include <drm/display/drm_dsc.h>
 #include <drm/display/drm_dsc_helper.h>
+#include <drm/drm_connector.h>
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_panel.h>
-#include <drm/drm_probe_helper.h>
 
 struct xiaomi_m16t {
 	struct drm_panel panel;
@@ -183,9 +183,7 @@ static int xiaomi_m16t_prepare(struct drm_panel *panel)
 	ret = xiaomi_m16t_on(ctx);
 	if (ret < 0) {
 		dev_err(dev, "Failed to initialize panel: %d\n", ret);
-		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
-		regulator_bulk_disable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
-		return ret;
+		goto err_reset;
 	}
 
 	drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
@@ -193,19 +191,22 @@ static int xiaomi_m16t_prepare(struct drm_panel *panel)
 	ret = mipi_dsi_picture_parameter_set(ctx->dsi, &pps);
 	if (ret < 0) {
 		dev_err(panel->dev, "failed to transmit PPS: %d\n", ret);
-		return ret;
+		goto err_reset;
 	}
 
 	ret = mipi_dsi_compression_mode(ctx->dsi, true);
 	if (ret < 0) {
 		dev_err(dev, "failed to enable compression mode: %d\n", ret);
-		return ret;
+		goto err_reset;
 	}
 
 	msleep(28); /* TODO: Is this panel-dependent? */
 
 	return 0;
 
+err_reset:
+	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+	regulator_disable(ctx->supplies[2].consumer);
 err_vddd:
 	regulator_disable(ctx->supplies[1].consumer);
 err_vddio:
@@ -229,31 +230,106 @@ static int xiaomi_m16t_unprepare(struct drm_panel *panel)
 	return 0;
 }
 
-static const struct drm_display_mode xiaomi_m16t_mode = {
-	.clock = (1080 + 48 + 4 + 64) * (2400 + 20 + 2 + 10) * 120 / 1000,
-	.hdisplay = 1080,
-	.hsync_start = 1080 + 48,
-	.hsync_end = 1080 + 48 + 4,
-	.htotal = 1080 + 48 + 4 + 64,
-	.vdisplay = 2400,
-	.vsync_start = 2400 + 20,
-	.vsync_end = 2400 + 20 + 2,
-	.vtotal = 2400 + 20 + 2 + 10,
-	.width_mm = 70,
-	.height_mm = 154,
-	.type = DRM_MODE_TYPE_DRIVER,
+/* Stock DFPS extends the vertical front porch at the 120 Hz pixel clock. */
+#define M16T_MODE(vfp, flags) {						\
+	.clock = 1196 * 2432 * 120 / 1000,				\
+	.hdisplay = 1080, .hsync_start = 1080 + 48,			\
+	.hsync_end = 1080 + 48 + 4, .htotal = 1196,			\
+	.vdisplay = 2400, .vsync_start = 2400 + (vfp),			\
+	.vsync_end = 2400 + (vfp) + 2, .vtotal = 2400 + (vfp) + 2 + 10,	\
+	.type = DRM_MODE_TYPE_DRIVER | (flags),				\
+}
+
+static const struct xiaomi_m16t_mode {
+	struct drm_display_mode mode;
+	u8 fps_gamma;
+} xiaomi_m16t_modes[] = {
+	{ M16T_MODE(20, DRM_MODE_TYPE_PREFERRED), 0x00 }, /* 120 Hz */
+	{ M16T_MODE(830, 0), 0x01 },			 /*  90 Hz */
+	{ M16T_MODE(2452, 0), 0x02 },			 /*  60 Hz */
 };
 
-static int xiaomi_m16t_get_modes(struct drm_panel *panel,
-				       struct drm_connector *connector)
+static const struct xiaomi_m16t_mode *
+xiaomi_m16t_find_mode(const struct drm_display_mode *mode)
 {
-	return drm_connector_helper_get_modes_fixed(connector, &xiaomi_m16t_mode);
+	for (unsigned int i = 0; i < ARRAY_SIZE(xiaomi_m16t_modes); i++)
+		if (drm_mode_equal(mode, &xiaomi_m16t_modes[i].mode))
+			return &xiaomi_m16t_modes[i];
+
+	return NULL;
+}
+
+static enum drm_mode_status
+xiaomi_m16t_mode_valid(struct drm_panel *panel, const struct drm_display_mode *mode)
+{
+	return xiaomi_m16t_find_mode(mode) ? MODE_OK : MODE_BAD;
+}
+
+static int xiaomi_m16t_enable(struct drm_panel *panel,
+			      const struct drm_display_mode *mode)
+{
+	struct mipi_dsi_device *dsi = to_xiaomi_m16t(panel)->dsi;
+	const struct xiaomi_m16t_mode *selected;
+	u8 payload[] = { 0x2f, 0 };
+	/* Stock fps-gamma commands are two-byte DCS long writes in HS mode. */
+	struct mipi_dsi_msg msg = {
+		.channel = dsi->channel,
+		.type = MIPI_DSI_DCS_LONG_WRITE,
+		.tx_buf = payload,
+		.tx_len = sizeof(payload),
+	};
+	ssize_t ret;
+
+	if (!panel->prepared)
+		return -EIO;
+
+	/* The power-on sequence already selects the preferred 120 Hz mode. */
+	if (!mode)
+		return 0;
+	selected = xiaomi_m16t_find_mode(mode);
+	if (WARN_ON(!selected))
+		return -EINVAL;
+	if (!selected->fps_gamma)
+		return 0;
+
+	payload[1] = selected->fps_gamma;
+	ret = dsi->host->ops->transfer(dsi->host, &msg);
+	if (ret < (ssize_t)sizeof(payload)) {
+		dev_err(panel->dev, "Failed to select %d Hz: %zd\n",
+			drm_mode_vrefresh(mode), ret);
+		return ret < 0 ? ret : -EIO;
+	}
+
+	return 0;
+}
+
+static int xiaomi_m16t_get_modes(struct drm_panel *panel,
+				 struct drm_connector *connector)
+{
+	struct drm_display_mode *mode;
+	unsigned int i;
+
+	connector->display_info.width_mm = 70;
+	connector->display_info.height_mm = 154;
+
+	for (i = 0; i < ARRAY_SIZE(xiaomi_m16t_modes); i++) {
+		mode = drm_mode_duplicate(connector->dev, &xiaomi_m16t_modes[i].mode);
+		if (!mode)
+			break;
+
+		drm_mode_set_name(mode);
+		drm_mode_probed_add(connector, mode);
+	}
+
+	return i;
 }
 
 static const struct drm_panel_funcs xiaomi_m16t_panel_funcs = {
 	.prepare = xiaomi_m16t_prepare,
+	.enable_for_mode = xiaomi_m16t_enable,
 	.unprepare = xiaomi_m16t_unprepare,
 	.get_modes = xiaomi_m16t_get_modes,
+	.mode_valid = xiaomi_m16t_mode_valid,
 };
 
 static int xiaomi_m16t_bl_update_status(struct backlight_device *bl)
@@ -265,12 +341,9 @@ static int xiaomi_m16t_bl_update_status(struct backlight_device *bl)
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 
 	ret = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
-	if (ret < 0)
-		return ret;
-
 	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 
-	return 0;
+	return ret;
 }
 
 // TODO: Check if /sys/class/backlight/.../actual_brightness actually returns
@@ -284,12 +357,9 @@ static int xiaomi_m16t_bl_get_brightness(struct backlight_device *bl)
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 
 	ret = mipi_dsi_dcs_get_display_brightness_large(dsi, &brightness);
-	if (ret < 0)
-		return ret;
-
 	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 
-	return brightness;
+	return ret < 0 ? ret : brightness;
 }
 
 static const struct backlight_ops xiaomi_m16t_bl_ops = {

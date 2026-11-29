@@ -239,8 +239,22 @@ EXPORT_SYMBOL(drm_panel_unprepare);
  */
 void drm_panel_enable(struct drm_panel *panel)
 {
+	drm_panel_enable_for_mode(panel, NULL);
+}
+EXPORT_SYMBOL(drm_panel_enable);
+
+/**
+ * drm_panel_enable_for_mode - enable a panel for the selected display mode
+ * @panel: DRM panel
+ * @mode: connector mode from the commit, or NULL for the default mode
+ *
+ * Like drm_panel_enable(), with the mode available to panels that need it.
+ */
+void drm_panel_enable_for_mode(struct drm_panel *panel,
+			       const struct drm_display_mode *mode)
+{
 	struct drm_panel_follower *follower;
-	int ret;
+	int ret = 0;
 
 	if (!panel)
 		return;
@@ -252,11 +266,12 @@ void drm_panel_enable(struct drm_panel *panel)
 
 	mutex_lock(&panel->follower_lock);
 
-	if (panel->funcs && panel->funcs->enable) {
+	if (panel->funcs && panel->funcs->enable_for_mode)
+		ret = panel->funcs->enable_for_mode(panel, mode);
+	else if (panel->funcs && panel->funcs->enable)
 		ret = panel->funcs->enable(panel);
-		if (ret < 0)
-			goto exit;
-	}
+	if (ret < 0)
+		goto exit;
 	panel->enabled = true;
 
 	ret = backlight_enable(panel->backlight);
@@ -277,7 +292,7 @@ void drm_panel_enable(struct drm_panel *panel)
 exit:
 	mutex_unlock(&panel->follower_lock);
 }
-EXPORT_SYMBOL(drm_panel_enable);
+EXPORT_SYMBOL(drm_panel_enable_for_mode);
 
 /**
  * drm_panel_disable - disable a panel
