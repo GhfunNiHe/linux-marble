@@ -32,9 +32,12 @@ void q6apm_voice_backend_close(struct snd_pcm_substream **stream)
 }
 
 int q6apm_voice_backend_open(struct snd_soc_component *component, unsigned int graph,
+			     enum q6apm_voice_route route,
 			     struct snd_pcm_substream **stream)
 {
-	const char *name = graph ? Q6APM_VOICE_TX_LINK : Q6APM_VOICE_RX_LINK;
+	bool headphones = route == Q6APM_VOICE_ROUTE_HEADPHONES;
+	const char *name = graph ? Q6APM_VOICE_TX_LINK :
+		headphones ? Q6APM_VOICE_HEADPHONES_LINK : Q6APM_VOICE_RX_LINK;
 	struct snd_soc_pcm_runtime *rtd, *selected = NULL;
 	struct snd_soc_dai *dai;
 	unsigned int tx_num, rx_num, tx[8], rx[8];
@@ -89,17 +92,24 @@ int q6apm_voice_backend_open(struct snd_soc_component *component, unsigned int g
 		     SNDRV_PCM_ACCESS_RW_INTERLEAVED);
 	snd_mask_none(hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT));
 	snd_mask_set_format(hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT),
-			    graph ? SNDRV_PCM_FORMAT_S16_LE : SNDRV_PCM_FORMAT_S32_LE);
+			    graph || headphones ? SNDRV_PCM_FORMAT_S16_LE :
+			    SNDRV_PCM_FORMAT_S32_LE);
 	snd_mask_none(hw_param_mask(params, SNDRV_PCM_HW_PARAM_SUBFORMAT));
 	snd_mask_set(hw_param_mask(params, SNDRV_PCM_HW_PARAM_SUBFORMAT), SNDRV_PCM_SUBFORMAT_STD);
-	q6apm_voice_interval(params, SNDRV_PCM_HW_PARAM_RATE, graph ? 48000 : 96000);
+	q6apm_voice_interval(params, SNDRV_PCM_HW_PARAM_RATE,
+			    graph || headphones ? 48000 : 96000);
 	q6apm_voice_interval(params, SNDRV_PCM_HW_PARAM_CHANNELS, 2);
 	q6apm_voice_interval(params, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, 256);
 	q6apm_voice_interval(params, SNDRV_PCM_HW_PARAM_PERIODS, 2);
 	q6apm_voice_interval(params, SNDRV_PCM_HW_PARAM_BUFFER_SIZE, 512);
 	ret = snd_pcm_kernel_ioctl(*stream, SNDRV_PCM_IOCTL_HW_PARAMS, params);
-	if (!ret)
-		ret = snd_pcm_kernel_ioctl(*stream, SNDRV_PCM_IOCTL_PREPARE, NULL);
+	if (ret) {
+		dev_err(component->dev, "voice backend %s HW_PARAMS failed: %d\n", name, ret);
+		goto out;
+	}
+	ret = snd_pcm_kernel_ioctl(*stream, SNDRV_PCM_IOCTL_PREPARE, NULL);
+	if (ret)
+		dev_err(component->dev, "voice backend %s PREPARE failed: %d\n", name, ret);
 	/* PREPARE powers DAPM/SoundWire; the raw voice graph supplies DSP START. */
 out:
 	if (ret)
