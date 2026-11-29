@@ -38,6 +38,10 @@
 #define  PAT_SRC_MASK			GENMASK(2, 0)
 #define   PAT_SRC_FIFO			0
 #define   PAT_SRC_DIRECT_PLAY		1
+#define HAP_CFG_SWR_ACCESS_REG		0x4E
+#define  SWR_PAT_CFG_EN_BIT		BIT(7)
+#define  SWR_PAT_INPUT_EN_BIT		BIT(6)
+#define  SWR_PAT_RES_N_BIT		BIT(5)
 #define HAP_CFG_TLRA_OL_HIGH_REG	0x5C
 #define  TLRA_OL_MSB_MASK		GENMASK(3, 0)
 #define   TLRA_STEP_US			5
@@ -954,6 +958,20 @@ static int qcom_haptics_probe(struct platform_device *pdev)
 		return dev_err_probe(h->dev, ret, "missing qcom,vmax-microvolt\n");
 
 	h->vmax_mv = clamp(vmax_uv / 1000, (u32)VMAX_STEP_MV, (u32)VMAX_MV_MAX);
+
+	/*
+	 * This driver supplies SPMI direct and FIFO playback only. Put the
+	 * unused PM8350B SoundWire endpoint in reset, as the vendor driver's
+	 * swr_slave_reg_disable() does, before configuring SPMI playback.
+	 */
+	if (of_device_is_compatible(h->dev->parent->of_node, "qcom,pm8350b")) {
+		ret = cfg_update_bits(h, HAP_CFG_SWR_ACCESS_REG,
+				      SWR_PAT_CFG_EN_BIT | SWR_PAT_INPUT_EN_BIT |
+				      SWR_PAT_RES_N_BIT, 0);
+		if (ret)
+			return dev_err_probe(h->dev, ret,
+					     "failed to disable unused SoundWire input\n");
+	}
 
 	ret = haptics_config_lra_period(h);
 	if (ret)
