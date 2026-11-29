@@ -70,14 +70,21 @@
 #define SWRM_V1_3_INTERRUPT_CLEAR				0x208
 #define SWRM_V2_0_INTERRUPT_CLEAR				0x5008
 #define SWRM_V1_3_INTERRUPT_CPU_EN				0x210
+#define SWRM_V1_7_INTERRUPT_STATUS_RMSK				0x1dfdfd
+#define SWRM_V1_7_INTERRUPT_RD_FIFO_OVERFLOW			BIT(18)
+#define SWRM_V1_7_INTERRUPT_RD_FIFO_UNDERFLOW			BIT(19)
+#define SWRM_V1_7_INTERRUPT_SPECIAL_CMD_ID_FINISHED			BIT(20)
 #define SWRM_V2_0_INTERRUPT_CPU_EN				0x5004
 #define SWRM_V1_3_CMD_FIFO_WR_CMD				0x300
+#define SWRM_V1_7_CMD_FIFO_WR_CMD				0x31c
 #define SWRM_V2_0_CMD_FIFO_WR_CMD				0x5020
 #define SWRM_V1_3_CMD_FIFO_RD_CMD				0x304
+#define SWRM_V1_7_CMD_FIFO_RD_CMD				0x320
 #define SWRM_V2_0_CMD_FIFO_RD_CMD				0x5024
 #define SWRM_CMD_FIFO_CMD					0x308
 #define SWRM_CMD_FIFO_FLUSH					0x1
 #define SWRM_V1_3_CMD_FIFO_STATUS				0x30C
+#define SWRM_V1_7_CMD_FIFO_STATUS				0x328
 #define SWRM_V2_0_CMD_FIFO_STATUS				0x5050
 #define SWRM_RD_CMD_FIFO_CNT_MASK				GENMASK(20, 16)
 #define SWRM_WR_CMD_FIFO_CNT_MASK				GENMASK(12, 8)
@@ -85,6 +92,7 @@
 #define SWRM_CONTINUE_EXEC_ON_CMD_IGNORE			BIT(31)
 #define SWRM_RD_WR_CMD_RETRIES					0x7
 #define SWRM_V1_3_CMD_FIFO_RD_FIFO_ADDR				0x318
+#define SWRM_V1_7_CMD_FIFO_RD_FIFO_ADDR				0x334
 #define SWRM_V2_0_CMD_FIFO_RD_FIFO_ADDR				0x5040
 #define SWRM_RD_FIFO_CMD_ID_MASK				GENMASK(11, 8)
 #define SWRM_ENUMERATOR_CFG_ADDR				0x500
@@ -270,6 +278,33 @@ static const struct qcom_swrm_data swrm_v1_6_data = {
 	.sw_clk_gate_required = true,
 	.max_reg = SWR_V1_3_MSTR_MAX_REG_ADDR,
 	.reg_layout = swrm_v1_3_reg_layout,
+};
+
+static const unsigned int swrm_v1_7_reg_layout[] = {
+	[SWRM_REG_FRAME_GEN_ENABLED] = SWRM_COMP_STATUS,
+	[SWRM_REG_INTERRUPT_STATUS] = SWRM_V1_3_INTERRUPT_STATUS,
+	/* v1.7 EE1 has its own FIFO and uses CPU1 interrupt enable. */
+	[SWRM_REG_INTERRUPT_MASK_ADDR] = SWRM_V1_3_INTERRUPT_CPU_EN,
+	[SWRM_REG_INTERRUPT_CLEAR] = SWRM_V1_3_INTERRUPT_CLEAR,
+	[SWRM_REG_INTERRUPT_CPU_EN] = SWRM_V1_3_INTERRUPT_CPU_EN,
+	[SWRM_REG_CMD_FIFO_WR_CMD] = SWRM_V1_7_CMD_FIFO_WR_CMD,
+	[SWRM_REG_CMD_FIFO_RD_CMD] = SWRM_V1_7_CMD_FIFO_RD_CMD,
+	[SWRM_REG_CMD_FIFO_STATUS] = SWRM_V1_7_CMD_FIFO_STATUS,
+	[SWRM_REG_CMD_FIFO_RD_FIFO_ADDR] = SWRM_V1_7_CMD_FIFO_RD_FIFO_ADDR,
+	[SWRM_OFFSET_DP_PORT_CTRL_BANK]		= 0x1124,
+	[SWRM_OFFSET_DP_PORT_CTRL_2_BANK]	= 0x1128,
+	[SWRM_OFFSET_DP_BLOCK_CTRL_1]		= 0x112c,
+	[SWRM_OFFSET_DP_BLOCK_CTRL2_BANK]	= 0x1130,
+	[SWRM_OFFSET_DP_PORT_HCTRL_BANK]	= 0x1134,
+	[SWRM_OFFSET_DP_BLOCK_CTRL3_BANK]	= 0x1138,
+	[SWRM_OFFSET_DP_SAMPLECTRL2_BANK]	= 0x113c,
+};
+
+static const struct qcom_swrm_data swrm_v1_7_data = {
+	.default_rows = 50,
+	.default_cols = 16,
+	.max_reg = SWR_V1_3_MSTR_MAX_REG_ADDR,
+	.reg_layout = swrm_v1_7_reg_layout,
 };
 
 static const unsigned int swrm_v2_0_reg_layout[] = {
@@ -712,6 +747,30 @@ static irqreturn_t qcom_swrm_wake_irq_handler(int irq, void *dev_id)
 	return IRQ_HANDLED;
 }
 
+static u32 qcom_swrm_irq_status(struct qcom_swrm_ctrl *ctrl, u32 status)
+{
+	u32 value;
+
+	if (ctrl->version != SWRM_VERSION_1_7_0)
+		return status;
+
+	/* Decode EE1 FIFO events through the existing common handler cases. */
+	value = status & ~(SWRM_INTERRUPT_STATUS_RD_FIFO_OVERFLOW |
+			   SWRM_INTERRUPT_STATUS_RD_FIFO_UNDERFLOW |
+			   SWRM_INTERRUPT_STATUS_SPECIAL_CMD_ID_FINISHED |
+			   SWRM_V1_7_INTERRUPT_RD_FIFO_OVERFLOW |
+			   SWRM_V1_7_INTERRUPT_RD_FIFO_UNDERFLOW |
+			   SWRM_V1_7_INTERRUPT_SPECIAL_CMD_ID_FINISHED);
+	if (status & SWRM_V1_7_INTERRUPT_RD_FIFO_OVERFLOW)
+		value |= SWRM_INTERRUPT_STATUS_RD_FIFO_OVERFLOW;
+	if (status & SWRM_V1_7_INTERRUPT_RD_FIFO_UNDERFLOW)
+		value |= SWRM_INTERRUPT_STATUS_RD_FIFO_UNDERFLOW;
+	if (status & SWRM_V1_7_INTERRUPT_SPECIAL_CMD_ID_FINISHED)
+		value |= SWRM_INTERRUPT_STATUS_SPECIAL_CMD_ID_FINISHED;
+
+	return value;
+}
+
 static irqreturn_t qcom_swrm_irq_handler(int irq, void *dev_id)
 {
 	struct qcom_swrm_ctrl *ctrl = dev_id;
@@ -723,7 +782,7 @@ static irqreturn_t qcom_swrm_irq_handler(int irq, void *dev_id)
 
 	ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_STATUS],
 		       &intr_sts);
-	intr_sts_masked = intr_sts & ctrl->intr_mask;
+	intr_sts_masked = qcom_swrm_irq_status(ctrl, intr_sts & ctrl->intr_mask);
 
 	do {
 		for (i = 0; i < SWRM_INTERRUPT_MAX; i++) {
@@ -849,7 +908,7 @@ static irqreturn_t qcom_swrm_irq_handler(int irq, void *dev_id)
 				intr_sts);
 		ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_STATUS],
 			       &intr_sts);
-		intr_sts_masked = intr_sts & ctrl->intr_mask;
+		intr_sts_masked = qcom_swrm_irq_status(ctrl, intr_sts & ctrl->intr_mask);
 	} while (intr_sts_masked);
 
 	clk_disable_unprepare(ctrl->hclk);
@@ -891,11 +950,14 @@ static int qcom_swrm_init(struct qcom_swrm_ctrl *ctrl)
 	/* Enable Auto enumeration */
 	ctrl->reg_write(ctrl, SWRM_ENUMERATOR_CFG_ADDR, 1);
 
-	ctrl->intr_mask = SWRM_INTERRUPT_STATUS_RMSK;
+	if (ctrl->version == SWRM_VERSION_1_7_0)
+		ctrl->intr_mask = SWRM_V1_7_INTERRUPT_STATUS_RMSK;
+	else
+		ctrl->intr_mask = SWRM_INTERRUPT_STATUS_RMSK;
 	/* Mask soundwire interrupts */
 	if (ctrl->version < SWRM_VERSION_2_0_0)
 		ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_MASK_ADDR],
-				SWRM_INTERRUPT_STATUS_RMSK);
+				ctrl->intr_mask);
 
 	/* Configure No pings */
 	ctrl->reg_read(ctrl, SWRM_MCP_CFG_ADDR, &val);
@@ -937,7 +999,7 @@ static int qcom_swrm_init(struct qcom_swrm_ctrl *ctrl)
 	/* enable CPU IRQs */
 	if (ctrl->mmio) {
 		ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_CPU_EN],
-				SWRM_INTERRUPT_STATUS_RMSK);
+				ctrl->intr_mask);
 	}
 
 	/* Set IRQ to PULSE */
@@ -1833,7 +1895,7 @@ static const struct of_device_id qcom_swrm_of_match[] = {
 	{ .compatible = "qcom,soundwire-v1.3.0", .data = &swrm_v1_3_data },
 	{ .compatible = "qcom,soundwire-v1.5.1", .data = &swrm_v1_5_data },
 	{ .compatible = "qcom,soundwire-v1.6.0", .data = &swrm_v1_6_data },
-	{ .compatible = "qcom,soundwire-v1.7.0", .data = &swrm_v1_5_data },
+	{ .compatible = "qcom,soundwire-v1.7.0", .data = &swrm_v1_7_data },
 	{ .compatible = "qcom,soundwire-v2.0.0", .data = &swrm_v2_0_data },
 	{ .compatible = "qcom,soundwire-v3.1.0", .data = &swrm_v3_0_data },
 	{/* sentinel */},
