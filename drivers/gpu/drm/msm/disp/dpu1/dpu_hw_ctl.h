@@ -246,6 +246,13 @@ struct dpu_hw_ctl_ops {
 	int (*reset)(struct dpu_hw_ctl *c);
 
 	/**
+	 * @hard_reset: force ctl path reset override
+	 * @ctx: ctl path ctx pointer
+	 * @enable: true to assert override, false to release
+	 */
+	void (*hard_reset)(struct dpu_hw_ctl *ctx, bool enable);
+
+	/**
 	 * @wait_reset_status: checks ctl reset status
 	 * @ctx       : ctl path ctx pointer
 	 *
