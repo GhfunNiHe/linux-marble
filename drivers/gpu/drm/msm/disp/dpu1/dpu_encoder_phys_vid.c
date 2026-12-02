@@ -3,6 +3,8 @@
  */
 
 #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
+#include <linux/delay.h>
+
 #include "dpu_encoder_phys.h"
 #include "dpu_hw_interrupts.h"
 #include "dpu_hw_merge3d.h"
@@ -571,8 +573,16 @@ static void dpu_encoder_phys_vid_prepare_for_kickoff(
 		DPU_ERROR_VIDENC(phys_enc, "ctl %d reset failure: %d\n",
 				ctl->idx, rc);
 		msm_disp_snapshot_state(drm_enc->dev);
-		dpu_core_irq_unregister_callback(phys_enc->dpu_kms,
-				phys_enc->irq[INTR_IDX_VSYNC]);
+		if (ctl->ops.hard_reset) {
+			ctl->ops.hard_reset(ctl, true);
+			usleep_range(20, 50);
+			ctl->ops.hard_reset(ctl, false);
+		}
+		/*
+		 * Request a CTL reset and DSC reprogram before the next flush,
+		 * matching downstream SDE, without permanently dropping VSYNC.
+		 */
+		phys_enc->enable_state = DPU_ENC_ERR_NEEDS_HW_RESET;
 	}
 }
 

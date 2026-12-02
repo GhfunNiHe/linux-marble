@@ -27,6 +27,7 @@
 #define   CTL_START                     0x01C
 #define   CTL_PREPARE                   0x0d0
 #define   CTL_SW_RESET                  0x030
+#define   CTL_SW_RESET_OVERRIDE         0x060
 #define   CTL_LAYER_EXTN_OFFSET         0x40
 #define   CTL_MERGE_3D_ACTIVE           0x0E4
 #define   CTL_DSC_ACTIVE                0x0E8
@@ -51,6 +52,7 @@
 #define CTL_FLUSH_MASK_CTL              BIT(17)
 
 #define DPU_REG_RESET_TIMEOUT_US        2000
+#define DPU_REG_WAIT_RESET_TIMEOUT_US   100000
 #define  MERGE_3D_IDX   23
 #define  DSC_IDX        22
 #define CDM_IDX         26
@@ -432,14 +434,28 @@ static u32 dpu_hw_ctl_poll_reset_status(struct dpu_hw_ctl *ctx, u32 timeout_us)
 	return status;
 }
 
+static void dpu_hw_ctl_hard_reset(struct dpu_hw_ctl *ctx, bool enable)
+{
+	struct dpu_hw_blk_reg_map *c = &ctx->hw;
+
+	pr_debug("hw ctl hard reset for ctl:%d, %d\n", ctx->idx - CTL_0, enable);
+	DPU_REG_WRITE(c, CTL_SW_RESET_OVERRIDE, enable);
+}
+
 static int dpu_hw_ctl_reset_control(struct dpu_hw_ctl *ctx)
 {
 	struct dpu_hw_blk_reg_map *c = &ctx->hw;
 
 	pr_debug("issuing hw ctl reset for ctl:%d\n", ctx->idx);
 	DPU_REG_WRITE(c, CTL_SW_RESET, 0x1);
-	if (dpu_hw_ctl_poll_reset_status(ctx, DPU_REG_RESET_TIMEOUT_US))
-		return -EINVAL;
+	if (dpu_hw_ctl_poll_reset_status(ctx, DPU_REG_RESET_TIMEOUT_US)) {
+		pr_warn("ctl:%d sw reset timed out, forcing override\n", ctx->idx);
+		dpu_hw_ctl_hard_reset(ctx, true);
+		usleep_range(20, 50);
+		dpu_hw_ctl_hard_reset(ctx, false);
+		if (DPU_REG_READ(c, CTL_SW_RESET) & 0x1)
+			return -EINVAL;
+	}
 
 	return 0;
 }
@@ -455,7 +471,7 @@ static int dpu_hw_ctl_wait_reset_status(struct dpu_hw_ctl *ctx)
 		return 0;
 
 	pr_debug("hw ctl reset is set for ctl:%d\n", ctx->idx);
-	if (dpu_hw_ctl_poll_reset_status(ctx, DPU_REG_RESET_TIMEOUT_US)) {
+	if (dpu_hw_ctl_poll_reset_status(ctx, DPU_REG_WAIT_RESET_TIMEOUT_US)) {
 		pr_err("hw recovery is not complete for ctl:%d\n", ctx->idx);
 		return -EINVAL;
 	}
@@ -848,6 +864,7 @@ struct dpu_hw_ctl *dpu_hw_ctl_init(struct drm_device *dev,
 	c->ops.is_started = dpu_hw_ctl_is_started;
 	c->ops.trigger_pending = dpu_hw_ctl_trigger_pending;
 	c->ops.reset = dpu_hw_ctl_reset_control;
+	c->ops.hard_reset = dpu_hw_ctl_hard_reset;
 	c->ops.wait_reset_status = dpu_hw_ctl_wait_reset_status;
 	if (mdss_ver->core_major_ver < 12) {
 		c->ops.clear_all_blendstages = dpu_hw_ctl_clear_all_blendstages;
