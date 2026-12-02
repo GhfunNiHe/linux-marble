@@ -19,6 +19,8 @@
 #include <linux/soc/qcom/pdr.h>
 #include <linux/soc/qcom/pmic_glink.h>
 #include <linux/math.h>
+#include <linux/notifier.h>
+#include <linux/suspend.h>
 #include <linux/unaligned.h>
 #include <linux/units.h>
 #include <linux/usb/qcom_mipps.h>
@@ -408,6 +410,7 @@ struct qcom_battmgr {
 
 	struct delayed_work mipps_work;
 	struct notifier_block mipps_nb;
+	struct notifier_block pm_nb;
 	atomic_t mipps_epoch;
 	/* Only the MiPPS worker updates its connection and retry budget. */
 	u64 mipps_attachment;
@@ -2322,6 +2325,39 @@ static void qcom_battmgr_mipps_stop(void *data)
 		qcom_mipps_port_restore(bm->dev->parent, bm->mipps_attachment);
 }
 
+static int qcom_battmgr_pm_notify(struct notifier_block *nb,
+				  unsigned long action, void *data)
+{
+	struct qcom_battmgr *bm = container_of(nb, struct qcom_battmgr, pm_nb);
+	int ret;
+
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+		if (bm->mipps_attachment && mipps_same_service(bm)) {
+			ret = qcom_mipps_port_restore(bm->dev->parent, bm->mipps_attachment);
+			if (ret && ret != -ENOTCONN && ret != -ESTALE)
+				dev_warn(bm->dev,
+					 "failed to restore USB device role before suspend: %d\n",
+					 ret);
+			else
+				WRITE_ONCE(bm->mipps_kept_host, false);
+		}
+		break;
+	case PM_POST_SUSPEND:
+		mipps_queue(bm, msecs_to_jiffies(250));
+		break;
+	}
+
+	return NOTIFY_OK;
+}
+
+static void qcom_battmgr_pm_stop(void *data)
+{
+	struct qcom_battmgr *bm = data;
+
+	unregister_pm_notifier(&bm->pm_nb);
+}
+
 static ssize_t request_vdm_cmd_show(struct device *dev, struct device_attribute *attr,
 				    char *buf)
 {
@@ -2848,6 +2884,13 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 		WRITE_ONCE(battmgr->mipps_enabled, true);
 		spin_unlock_irq(&battmgr->xm_lock);
 		ret = devm_add_action_or_reset(dev, qcom_battmgr_mipps_stop, battmgr);
+		if (ret)
+			return ret;
+		battmgr->pm_nb.notifier_call = qcom_battmgr_pm_notify;
+		ret = register_pm_notifier(&battmgr->pm_nb);
+		if (ret)
+			return ret;
+		ret = devm_add_action_or_reset(dev, qcom_battmgr_pm_stop, battmgr);
 		if (ret)
 			return ret;
 		mipps_queue(battmgr, msecs_to_jiffies(250));
