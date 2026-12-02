@@ -12,6 +12,7 @@
 #include <linux/module.h>
 #include <linux/delay.h>
 #include <linux/slab.h>
+#include <linux/suspend.h>
 #include <linux/usb/typec_dp.h>
 #include <linux/usb/typec_tbt.h>
 
@@ -27,6 +28,16 @@
  * before it is actually passed to the PPM.
  */
 #define UCSI_TIMEOUT_MS		10000
+
+static bool ucsi_role_change_allowed(struct ucsi *ucsi)
+{
+	if (pm_suspend_target_state != PM_SUSPEND_ON) {
+		dev_dbg(ucsi->dev, "deferring USB role change during suspend\n");
+		return false;
+	}
+
+	return true;
+}
 
 void ucsi_notify_common(struct ucsi *ucsi, u32 cci)
 {
@@ -1365,10 +1376,12 @@ static void ucsi_partner_change(struct ucsi_connector *con)
 		UCSI_CONSTAT(con, PARTNER_FLAG_USB4_GEN4)))))
 		u_role = USB_ROLE_NONE;
 
-	ret = usb_role_switch_set_role(con->usb_role_sw, u_role);
-	if (ret)
-		dev_err(con->ucsi->dev, "con:%d: failed to set usb role:%d\n",
-			con->num, u_role);
+	if (ucsi_role_change_allowed(con->ucsi)) {
+		ret = usb_role_switch_set_role(con->usb_role_sw, u_role);
+		if (ret)
+			dev_err(con->ucsi->dev, "con:%d: failed to set usb role:%d\n",
+				con->num, u_role);
+	}
 }
 
 static int ucsi_check_connection(struct ucsi_connector *con)
@@ -1994,11 +2007,13 @@ static int ucsi_register_port(struct ucsi *ucsi, struct ucsi_connector *con)
 	if (!(UCSI_CONSTAT(con, PARTNER_FLAG_USB)))
 		u_role = USB_ROLE_NONE;
 
-	ret = usb_role_switch_set_role(con->usb_role_sw, u_role);
-	if (ret) {
-		dev_err(ucsi->dev, "con:%d: failed to set usb role:%d\n",
-			con->num, u_role);
-		ret = 0;
+	if (ucsi_role_change_allowed(ucsi)) {
+		ret = usb_role_switch_set_role(con->usb_role_sw, u_role);
+		if (ret) {
+			dev_err(ucsi->dev, "con:%d: failed to set usb role:%d\n",
+				con->num, u_role);
+			ret = 0;
+		}
 	}
 
 	if (con->partner && UCSI_CONSTAT(con, PWR_OPMODE) == UCSI_CONSTAT_PWR_OPMODE_PD) {

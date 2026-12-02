@@ -6,6 +6,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
+#include <linux/suspend.h>
 #include <linux/usb/gadget.h>
 #include <linux/usb/qcom_mipps.h>
 
@@ -279,6 +280,10 @@ static int change_role(struct device *glink, u64 attachment, bool host,
 int qcom_mipps_port_host(struct device *glink, u64 attachment, bool *swapped)
 {
 	*swapped = false;
+
+	if (pm_suspend_target_state != PM_SUSPEND_ON)
+		return -EBUSY;
+
 	return change_role(glink, attachment, true, swapped);
 }
 EXPORT_SYMBOL_GPL(qcom_mipps_port_host);
@@ -298,6 +303,8 @@ int qcom_mipps_port_run(struct device *glink, u64 attachment,
 
 	if (!attachment)
 		return -EINVAL;
+	if (pm_suspend_target_state != PM_SUSPEND_ON)
+		return -EBUSY;
 	down_read(&port_lifetime);
 	con = port_for(glink);
 	if (con) {
