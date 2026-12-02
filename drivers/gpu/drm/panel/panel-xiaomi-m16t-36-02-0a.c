@@ -158,6 +158,44 @@ static int xiaomi_m16t_off(struct xiaomi_m16t *ctx)
 	return dsi_ctx.accum_err;
 }
 
+static void xiaomi_m16t_power_off(struct xiaomi_m16t *ctx)
+{
+	/* reverse of stock on order: vci, vddd, vddio */
+	regulator_disable(ctx->supplies[2].consumer);
+	usleep_range(2000, 3000);
+	regulator_disable(ctx->supplies[1].consumer);
+	usleep_range(2000, 3000);
+	regulator_disable(ctx->supplies[0].consumer);
+	usleep_range(2000, 3000);
+}
+
+#define XIAOMI_M16T_HANDOVER_OFF_MS	500
+
+/*
+ * ABL leaves the panel powered for continuous splash. Because the panel rails
+ * are RPMh LDOs, the first regulator_enable() in prepare only adds the APPS
+ * vote without cycling power, leaving the DDIC out of sync or dark until a
+ * full DPMS off/on cycle. Power the panel down here before attaching to the
+ * DSI host (while DSI lanes are idle), matching panel-xiaomi-m16t-36-0d-0b.
+ */
+static int xiaomi_m16t_handover(struct xiaomi_m16t *ctx)
+{
+	struct device *dev = &ctx->dsi->dev;
+	int ret;
+
+	ret = regulator_bulk_enable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
+	if (ret < 0)
+		return dev_err_probe(dev, ret,
+				     "Failed to take supplies for handover power-down\n");
+
+	dev_info(dev, "powering the panel down for %d ms after bootloader handover\n",
+		 XIAOMI_M16T_HANDOVER_OFF_MS);
+	xiaomi_m16t_power_off(ctx);
+	msleep(XIAOMI_M16T_HANDOVER_OFF_MS);
+
+	return 0;
+}
+
 static int xiaomi_m16t_prepare(struct drm_panel *panel)
 {
 	struct xiaomi_m16t *ctx = to_xiaomi_m16t(panel);
@@ -225,7 +263,7 @@ static int xiaomi_m16t_unprepare(struct drm_panel *panel)
 		dev_err(dev, "Failed to un-initialize panel: %d\n", ret);
 
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
-	regulator_bulk_disable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
+	xiaomi_m16t_power_off(ctx);
 
 	return 0;
 }
@@ -335,36 +373,38 @@ static const struct drm_panel_funcs xiaomi_m16t_panel_funcs = {
 static int xiaomi_m16t_bl_update_status(struct backlight_device *bl)
 {
 	struct mipi_dsi_device *dsi = bl_get_data(bl);
+	struct xiaomi_m16t *ctx = mipi_dsi_get_drvdata(dsi);
 	u16 brightness = backlight_get_brightness(bl);
-	int ret;
+	u8 payload[] = {
+		MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
+		brightness >> 8,
+		brightness & 0xff,
+	};
+	/* Send brightness in HS mode without mutating shared dsi->mode_flags. */
+	struct mipi_dsi_msg msg = {
+		.channel = dsi->channel,
+		.type = MIPI_DSI_DCS_LONG_WRITE,
+		.tx_buf = payload,
+		.tx_len = sizeof(payload),
+	};
+	ssize_t ret;
 
-	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	/*
+	 * Skip DSI writes while unprepared (e.g. systemd-backlight during boot
+	 * or blank); drm_panel_enable() applies bl->props.brightness on power-on.
+	 */
+	if (!ctx->panel.prepared)
+		return 0;
 
-	ret = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
-	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	ret = dsi->host->ops->transfer(dsi->host, &msg);
+	if (ret < (ssize_t)sizeof(payload))
+		return ret < 0 ? ret : -EIO;
 
-	return ret;
-}
-
-// TODO: Check if /sys/class/backlight/.../actual_brightness actually returns
-// correct values. If not, remove this function.
-static int xiaomi_m16t_bl_get_brightness(struct backlight_device *bl)
-{
-	struct mipi_dsi_device *dsi = bl_get_data(bl);
-	u16 brightness;
-	int ret;
-
-	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
-
-	ret = mipi_dsi_dcs_get_display_brightness_large(dsi, &brightness);
-	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
-
-	return ret < 0 ? ret : brightness;
+	return 0;
 }
 
 static const struct backlight_ops xiaomi_m16t_bl_ops = {
 	.update_status = xiaomi_m16t_bl_update_status,
-	.get_brightness = xiaomi_m16t_bl_get_brightness,
 };
 
 static struct backlight_device *
@@ -474,6 +514,12 @@ static int xiaomi_m16t_probe(struct mipi_dsi_device *dsi)
 		ctx->dsc.rc_range_params[i].range_max_qp = max_qp[i];
 		ctx->dsc.rc_range_params[i].range_bpg_offset =
 			bpg[i] & DSC_RANGE_BPG_OFFSET_MASK;
+	}
+
+	ret = xiaomi_m16t_handover(ctx);
+	if (ret < 0) {
+		drm_panel_remove(&ctx->panel);
+		return ret;
 	}
 
 	ret = mipi_dsi_attach(dsi);
