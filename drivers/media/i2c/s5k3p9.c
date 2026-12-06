@@ -729,6 +729,8 @@ static int s5k3p9_write_window(struct s5k3p9 *s5k3p9, const u8 *data,
 		ret = i2c_master_send(s5k3p9->client, buf, chunk + 2);
 		if (ret < 0)
 			return ret;
+		if (ret != (int)(chunk + 2))
+			return -EIO;
 		data += chunk;
 		len -= chunk;
 	}
