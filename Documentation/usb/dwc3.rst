@@ -2,6 +2,29 @@
 DWC3 driver
 ===========
 
+Dual-role switching and power management
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Role-switch and extcon notifications can arrive while the controller is
+system-suspended. They record the requested controller mode and USB role
+together and queue the existing freezable role worker. Glue notifications
+that access hardware run in that worker with a runtime PM reference held,
+after system resume has restored the controller's resources. A runtime PM
+reference alone does not protect a notification running during system sleep.
+
+The USB role is separate from the controller mode: ``USB_ROLE_NONE`` keeps
+the configured default mode but still requires the glue to update its
+connection state. Notifications received while the worker is frozen are
+coalesced, and the latest requested state is applied after thawing. If
+runtime resume fails, the worker reports the error and leaves the existing
+host or gadget intact.
+
+Verify changes to this path with both host and gadget connections, including
+disconnects that retain the default mode. Suspend with a peripheral attached
+and with an empty port, change the connection during sleep, then check the
+role, enumeration and subsequent suspend/resume cycles. On platforms with
+charger-driven data-role swaps, also check charging across resume.
+
 
 TODO
 ~~~~

@@ -169,20 +169,34 @@ static void __dwc3_set_mode(struct work_struct *work)
 	int ret;
 	u32 reg;
 	u32 desired_dr_role;
+	enum usb_role desired_usb_role;
 	int i;
 
 	mutex_lock(&dwc->mutex);
 	spin_lock_irqsave(&dwc->lock, flags);
 	desired_dr_role = dwc->desired_dr_role;
+	desired_usb_role = dwc->desired_usb_role;
 	spin_unlock_irqrestore(&dwc->lock, flags);
 
-	pm_runtime_get_sync(dwc->dev);
+	ret = pm_runtime_resume_and_get(dwc->dev);
+	if (ret < 0) {
+		dev_err(dwc->dev, "failed to resume for role switch: %d\n", ret);
+		goto out_unlock;
+	}
 
 	if (dwc->current_dr_role == DWC3_GCTL_PRTCAP_OTG)
 		dwc3_otg_update(dwc, 0);
 
 	if (!desired_dr_role)
 		goto out;
+
+	/*
+	 * Glue may access registers, so notify it from this freezable worker
+	 * with the controller resumed. NONE can keep the default mode while
+	 * still requiring the glue to update its connection state.
+	 */
+	if (desired_dr_role != DWC3_GCTL_PRTCAP_OTG)
+		dwc3_pre_set_role(dwc, desired_usb_role);
 
 	if (desired_dr_role == dwc->current_dr_role)
 		goto out;
@@ -284,10 +298,11 @@ static void __dwc3_set_mode(struct work_struct *work)
 
 out:
 	pm_runtime_put_autosuspend(dwc->dev);
+out_unlock:
 	mutex_unlock(&dwc->mutex);
 }
 
-void dwc3_set_mode(struct dwc3 *dwc, u32 mode)
+void dwc3_set_mode(struct dwc3 *dwc, u32 mode, enum usb_role role)
 {
 	unsigned long flags;
 
@@ -296,6 +311,7 @@ void dwc3_set_mode(struct dwc3 *dwc, u32 mode)
 
 	spin_lock_irqsave(&dwc->lock, flags);
 	dwc->desired_dr_role = mode;
+	dwc->desired_usb_role = role;
 	spin_unlock_irqrestore(&dwc->lock, flags);
 
 	queue_work(system_freezable_wq, &dwc->drd_work);
