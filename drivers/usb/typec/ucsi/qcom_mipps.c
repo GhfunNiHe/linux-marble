@@ -295,11 +295,6 @@ int qcom_mipps_port_run(struct device *glink, u64 attachment,
 	if (con) {
 		mutex_lock(&role_lock);
 		mutex_lock(&con->lock);
-		/* Retry after connector work; it may be frozen for system sleep. */
-		if (test_bit(EVENT_PENDING, &con->ucsi->flags)) {
-			ret = -EAGAIN;
-			goto out_unlock;
-		}
 		ret = snapshot(con, attachment, &state);
 		if (!ret && state.usb_data)
 			ret = -EBUSY;
@@ -307,9 +302,11 @@ int qcom_mipps_port_run(struct device *glink, u64 attachment,
 			ret = -EAGAIN;
 		if (!ret && usb_role_switch_get_role(con->usb_role_sw) != USB_ROLE_HOST)
 			ret = -EAGAIN;
+		/* A connector change can arrive while the role switch is busy. */
+		if (!ret && test_bit(EVENT_PENDING, &con->ucsi->flags))
+			ret = -EAGAIN;
 		if (!ret)
 			ret = fn(data);
-out_unlock:
 		mutex_unlock(&con->lock);
 		mutex_unlock(&role_lock);
 	}
