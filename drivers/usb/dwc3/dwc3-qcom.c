@@ -17,6 +17,7 @@
 #include <linux/usb/of.h>
 #include <linux/reset.h>
 #include <linux/iopoll.h>
+#include <linux/spinlock.h>
 #include <linux/usb/hcd.h>
 #include <linux/usb.h>
 #include "core.h"
@@ -77,14 +78,13 @@ struct dwc3_qcom {
 	struct reset_control	*resets;
 	struct dwc3_qcom_port	ports[DWC3_QCOM_MAX_PORTS];
 	u8			num_ports;
+	spinlock_t		vbus_lock; /* protects vbus_override_allowed */
+	bool			vbus_override_allowed;
 
-	enum usb_dr_mode	mode;
 	bool			is_suspended;
 	bool			pm_suspended;
 	struct icc_path		*icc_path_ddr;
 	struct icc_path		*icc_path_apps;
-
-	enum usb_role		current_role;
 };
 
 #define to_dwc3_qcom(d) container_of((d), struct dwc3_qcom, dwc)
@@ -561,33 +561,23 @@ static int dwc3_qcom_setup_irq(struct dwc3_qcom *qcom, struct platform_device *p
 static void dwc3_qcom_set_role_notifier(struct dwc3 *dwc, enum usb_role next_role)
 {
 	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
-
-	if (qcom->current_role == next_role)
-		return;
-
-	if (pm_runtime_resume_and_get(qcom->dev)) {
-		dev_dbg(qcom->dev, "Failed to resume device\n");
-		return;
-	}
-
-	if (qcom->current_role == USB_ROLE_DEVICE)
-		dwc3_qcom_vbus_override_enable(qcom, false);
-	else if (qcom->current_role != USB_ROLE_DEVICE)
-		dwc3_qcom_vbus_override_enable(qcom, true);
-
-	pm_runtime_mark_last_busy(qcom->dev);
-	pm_runtime_put_sync(qcom->dev);
+	unsigned long flags;
+	bool enable = next_role == USB_ROLE_DEVICE;
 
 	/*
-	 * Current role changes via usb_role_switch_set_role callback protected
-	 * internally by mutex lock.
+	 * The core serializes role notifications in its freezable worker and
+	 * holds a runtime PM reference while accessing the glue registers.
 	 */
-	qcom->current_role = next_role;
+	spin_lock_irqsave(&qcom->vbus_lock, flags);
+	qcom->vbus_override_allowed = enable;
+	dwc3_qcom_vbus_override_enable(qcom, enable);
+	spin_unlock_irqrestore(&qcom->vbus_lock, flags);
 }
 
 static void dwc3_qcom_run_stop_notifier(struct dwc3 *dwc, bool is_on)
 {
 	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
+	unsigned long flags;
 
 	/*
 	 * When autosuspend is enabled and controller goes to suspend
@@ -598,7 +588,10 @@ static void dwc3_qcom_run_stop_notifier(struct dwc3 *dwc, bool is_on)
 	if (!is_on)
 		return;
 
-	dwc3_qcom_vbus_override_enable(qcom, true);
+	spin_lock_irqsave(&qcom->vbus_lock, flags);
+	if (qcom->vbus_override_allowed)
+		dwc3_qcom_vbus_override_enable(qcom, true);
+	spin_unlock_irqrestore(&qcom->vbus_lock, flags);
 	pm_runtime_mark_last_busy(qcom->dev);
 }
 
@@ -623,6 +616,7 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	qcom->dev = &pdev->dev;
+	spin_lock_init(&qcom->vbus_lock);
 
 	qcom->resets = devm_reset_control_array_get_optional_exclusive(dev);
 	if (IS_ERR(qcom->resets)) {
@@ -683,19 +677,9 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	if (ignore_pipe_clk)
 		dwc3_qcom_select_utmi_clk(qcom);
 
-	qcom->mode = usb_get_dr_mode(dev);
-
-	if (qcom->mode == USB_DR_MODE_HOST) {
-		qcom->current_role = USB_ROLE_HOST;
-	} else if (qcom->mode == USB_DR_MODE_PERIPHERAL) {
-		qcom->current_role = USB_ROLE_DEVICE;
+	if (usb_get_dr_mode(dev) == USB_DR_MODE_PERIPHERAL) {
+		qcom->vbus_override_allowed = true;
 		dwc3_qcom_vbus_override_enable(qcom, true);
-	} else {
-		if ((device_property_read_bool(dev, "usb-role-switch")) &&
-		    (usb_get_role_switch_default_mode(dev) == USB_DR_MODE_HOST))
-			qcom->current_role = USB_ROLE_HOST;
-		else
-			qcom->current_role = USB_ROLE_DEVICE;
 	}
 
 	qcom->dwc.glue_ops = &dwc3_qcom_glue_ops;
