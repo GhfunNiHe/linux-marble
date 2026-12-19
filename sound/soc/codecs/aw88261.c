@@ -191,11 +191,11 @@ static int aw88261_dev_configure_syspll(struct aw88261 *aw88261)
 	int ret;
 
 	/*
-	 * Some boards (e.g. Xiaomi marble) run the amplifiers in a TDM layout
-	 * that is fully described by the vendor ACF register profile. Keep
-	 * those interface settings instead of deriving them from hw_params.
+	 * AW88263S has a different register map from AW88261, and some boards
+	 * run a TDM layout fully described by the vendor ACF profile. Keep those
+	 * interface settings instead of deriving them from hw_params.
 	 */
-	if (aw88261->keep_fw_i2s)
+	if (aw88261->keep_fw_i2s || aw_dev->chip_id == AW88263S_CHIP_ID)
 		return aw88261_dev_check_pll(aw_dev);
 
 	/* Configure TDM slots (I2S is represented as no slots) */
@@ -511,7 +511,8 @@ static int aw88261_dev_reg_update(struct aw88261 *aw88261,
 		}
 
 		/* i2stxen */
-		if (reg_addr == AW88261_I2SCTRL3_REG && !aw88261->keep_fw_i2s) {
+		if (reg_addr == AW88261_I2SCTRL3_REG &&
+		    !aw88261->keep_fw_i2s && aw_dev->chip_id != AW88263S_CHIP_ID) {
 			/* close tx */
 			reg_val &= AW88261_I2STXEN_MASK;
 			reg_val |= AW88261_I2STXEN_DISABLE_VALUE;
