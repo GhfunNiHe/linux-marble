@@ -66,6 +66,11 @@ Notifications remain pending until thaw, when the current connection state
 is read and acknowledged. Transport command completions remain available
 while the workers drain before suspend.
 
+If the PMIC GLINK service goes down and comes back while that work is
+frozen, the old ports are unregistered before the interface is registered
+again. A pending event belongs to its original interface and must not block
+the first notification from the new one.
+
 Charger work must retry a pending UCSI connector event rather than flush its
 worker, which may already be frozen. Pending partner tasks are cancelled and
 freed directly when a port is unregistered.
