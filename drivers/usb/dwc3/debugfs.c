@@ -449,7 +449,8 @@ static ssize_t dwc3_mode_write(struct file *file,
 	if (!strncmp(buf, "otg", 3))
 		mode = DWC3_GCTL_PRTCAP_OTG;
 
-	dwc3_set_mode(dwc, mode);
+	dwc3_set_mode(dwc, mode, mode == DWC3_GCTL_PRTCAP_HOST ? USB_ROLE_HOST :
+		      mode == DWC3_GCTL_PRTCAP_DEVICE ? USB_ROLE_DEVICE : USB_ROLE_NONE);
 
 	return count;
 }
