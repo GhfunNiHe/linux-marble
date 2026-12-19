@@ -34,14 +34,8 @@ void ucsi_notify_common(struct ucsi *ucsi, u32 cci)
 	if (cci & UCSI_CCI_BUSY)
 		return;
 
-	if (UCSI_CCI_CONNECTOR(cci)) {
-		if (!ucsi->cap.num_connectors ||
-		    UCSI_CCI_CONNECTOR(cci) <= ucsi->cap.num_connectors)
-			ucsi_connector_change(ucsi, UCSI_CCI_CONNECTOR(cci));
-		else
-			dev_err(ucsi->dev, "bogus connector number in CCI: %lu\n",
-				UCSI_CCI_CONNECTOR(cci));
-	}
+	if (UCSI_CCI_CONNECTOR(cci))
+		ucsi_connector_change(ucsi, UCSI_CCI_CONNECTOR(cci));
 
 	if (cci & UCSI_CCI_ACK_COMPLETE &&
 	    test_and_clear_bit(ACK_PENDING, &ucsi->flags))
@@ -1357,6 +1351,9 @@ static void ucsi_partner_change(struct ucsi_connector *con)
 		    (con->ucsi->version >= UCSI_VERSION_2_0 &&
 		    UCSI_CONSTAT(con, PARTNER_FLAG_USB4_GEN3))) && con->partner)
 			typec_partner_set_usb_mode(con->partner, USB_MODE_USB4);
+	} else {
+		/* A disconnect may still report the previous partner type. */
+		u_role = USB_ROLE_NONE;
 	}
 
 	if ((!UCSI_CONSTAT(con, PARTNER_FLAG_USB)) &&
@@ -1566,7 +1563,8 @@ void ucsi_connector_change(struct ucsi *ucsi, u8 num)
 {
 	struct ucsi_connector *con;
 
-	if (!(ucsi->ntfy & UCSI_ENABLE_NTFY_CONNECTOR_CHANGE)) {
+	guard(spinlock_irqsave)(&ucsi->event_lock);
+	if (!ucsi->connector || !(ucsi->ntfy & UCSI_ENABLE_NTFY_CONNECTOR_CHANGE)) {
 		dev_dbg(ucsi->dev, "Early connector change event\n");
 		return;
 	}
@@ -1854,15 +1852,10 @@ static int ucsi_register_port(struct ucsi *ucsi, struct ucsi_connector *con)
 	enum typec_accessory *accessory = cap->accessory;
 	enum usb_role u_role = USB_ROLE_NONE;
 	u64 command;
-	char *name;
 	int ret;
 
-	name = kasprintf(GFP_KERNEL, "%s-con%d", dev_name(ucsi->dev), con->num);
-	if (!name)
-		return -ENOMEM;
-
-	con->wq = alloc_ordered_workqueue("%s", WQ_FREEZABLE | WQ_MEM_RECLAIM, name);
-	kfree(name);
+	con->wq = alloc_ordered_workqueue("%s-con%d", WQ_FREEZABLE | WQ_MEM_RECLAIM,
+					  dev_name(ucsi->dev), con->num);
 	if (!con->wq)
 		return -ENOMEM;
 
@@ -1875,9 +1868,12 @@ static int ucsi_register_port(struct ucsi *ucsi, struct ucsi_connector *con)
 
 	cap->fwnode = ucsi_find_fwnode(con);
 	con->usb_role_sw = fwnode_usb_role_switch_get(cap->fwnode);
-	if (IS_ERR(con->usb_role_sw))
-		return dev_err_probe(ucsi->dev, PTR_ERR(con->usb_role_sw),
-			"con%d: failed to get usb role switch\n", con->num);
+	if (IS_ERR(con->usb_role_sw)) {
+		ret = dev_err_probe(ucsi->dev, PTR_ERR(con->usb_role_sw),
+				    "con%d: failed to get usb role switch\n", con->num);
+		fwnode_handle_put(cap->fwnode);
+		return ret;
+	}
 
 	/* Delay other interactions with the con until registration is complete */
 	mutex_lock(&con->lock);
@@ -1887,7 +1883,7 @@ static int ucsi_register_port(struct ucsi *ucsi, struct ucsi_connector *con)
 	command |= UCSI_CONNECTOR_NUMBER(con->num);
 	ret = ucsi_send_command(ucsi, command, &con->cap, sizeof(con->cap));
 	if (ret < 0)
-		goto out_unlock;
+		goto out;
 
 	if (UCSI_CONCAP(con, OPMODE_DRP))
 		cap->data = TYPEC_PORT_DRD;
@@ -1992,7 +1988,7 @@ static int ucsi_register_port(struct ucsi *ucsi, struct ucsi_connector *con)
 	}
 
 	/* Only notify USB controller if partner supports USB data */
-	if (!(UCSI_CONSTAT(con, PARTNER_FLAG_USB)))
+	if (!UCSI_CONSTAT(con, CONNECTED) || !UCSI_CONSTAT(con, PARTNER_FLAG_USB))
 		u_role = USB_ROLE_NONE;
 
 	ret = usb_role_switch_set_role(con->usb_role_sw, u_role);
@@ -2013,13 +2009,7 @@ static int ucsi_register_port(struct ucsi *ucsi, struct ucsi_connector *con)
 
 out:
 	fwnode_handle_put(cap->fwnode);
-out_unlock:
 	mutex_unlock(&con->lock);
-
-	if (ret && con->wq) {
-		destroy_workqueue(con->wq);
-		con->wq = NULL;
-	}
 
 	return ret;
 }
@@ -2030,23 +2020,17 @@ static void ucsi_unregister_port(struct ucsi_connector *con)
 
 	ucsi_mipps_port_del(con);
 
-	if (con->wq) {
-		mutex_lock(&con->lock);
-		ucsi_unregister_partner(con);
-		/* A frozen queue cannot run pending tasks to free them. */
-		list_for_each_entry_safe(uwork, tmp, &con->partner_tasks, node) {
-			if (cancel_delayed_work(&uwork->work)) {
-				list_del(&uwork->node);
-				kfree(uwork);
-			}
+	mutex_lock(&con->lock);
+	ucsi_unregister_partner(con);
+	/* A frozen queue cannot run pending tasks to free them. */
+	list_for_each_entry_safe(uwork, tmp, &con->partner_tasks, node) {
+		if (cancel_delayed_work(&uwork->work)) {
+			list_del(&uwork->node);
+			kfree(uwork);
 		}
-		mutex_unlock(&con->lock);
-
-		destroy_workqueue(con->wq);
-		con->wq = NULL;
-	} else {
-		ucsi_unregister_partner(con);
 	}
+	mutex_unlock(&con->lock);
+	destroy_workqueue(con->wq);
 
 	ucsi_unregister_altmodes(con, UCSI_RECIPIENT_CON);
 	ucsi_unregister_port_psy(con);
@@ -2059,6 +2043,29 @@ static void ucsi_unregister_port(struct ucsi_connector *con)
 	con->pd = NULL;
 	typec_unregister_port(con->port);
 	con->port = NULL;
+	usb_role_switch_put(con->usb_role_sw);
+}
+
+static void ucsi_unregister_ports(struct ucsi *ucsi, struct ucsi_connector *connector)
+{
+	int i;
+
+	/* Close both queueing paths before draining work that uses the ports. */
+	scoped_guard(spinlock_irqsave, &ucsi->event_lock)
+		WRITE_ONCE(ucsi->connector, NULL);
+	cancel_work_sync(&ucsi->resume_work);
+	for (i = 0; i < ucsi->cap.num_connectors; i++) {
+		struct ucsi_connector *con = &connector[i];
+
+		if (con->wq) {
+			cancel_work_sync(&con->work);
+			ucsi_unregister_port(con);
+		}
+		lockdep_unregister_key(&con->lock_key);
+	}
+	clear_bit(EVENT_PENDING, &ucsi->flags);
+	ucsi->ntfy = 0;
+	kfree(connector);
 }
 
 static u64 ucsi_get_supported_notifications(struct ucsi *ucsi)
@@ -2107,7 +2114,7 @@ static u64 ucsi_get_supported_notifications(struct ucsi *ucsi)
  */
 static int ucsi_init(struct ucsi *ucsi)
 {
-	struct ucsi_connector *con, *connector;
+	struct ucsi_connector *connector;
 	u64 command, ntfy;
 	u32 cci;
 	int ret;
@@ -2163,22 +2170,17 @@ static int ucsi_init(struct ucsi *ucsi)
 			goto err_unregister;
 	}
 
-	/*
-	 * Set ucsi->connector before enabling notifications. A connector
-	 * change event can be handled as soon as the notifications are
-	 * enabled below, and ucsi_connector_change() indexes into
-	 * ucsi->connector, so it must not be NULL at that point.
-	 */
-	ucsi->connector = connector;
-
-	/* Enable all supported notifications */
+	/* A connector change can arrive before the enable command returns. */
 	ntfy = ucsi_get_supported_notifications(ucsi);
+	scoped_guard(spinlock_irqsave, &ucsi->event_lock) {
+		ucsi->connector = connector;
+		ucsi->ntfy = ntfy;
+	}
+
 	command = UCSI_SET_NOTIFICATION_ENABLE | ntfy;
 	ret = ucsi_send_command(ucsi, command, NULL, 0);
 	if (ret < 0)
 		goto err_unregister;
-
-	ucsi->ntfy = ntfy;
 
 	mutex_lock(&ucsi->ppm_lock);
 	ret = ucsi->ops->read_cci(ucsi, &cci);
@@ -2190,19 +2192,11 @@ static int ucsi_init(struct ucsi *ucsi)
 	if (UCSI_CCI_CONNECTOR(cci))
 		ucsi_connector_change(ucsi, UCSI_CCI_CONNECTOR(cci));
 
+	ucsi_debugfs_register(ucsi);
 	return 0;
 
 err_unregister:
-	ucsi->connector = NULL;
-	for (con = connector; con->port; con++)
-		ucsi_unregister_port(con);
-	for (i = 0; i < ucsi->cap.num_connectors; i++)
-		lockdep_unregister_key(&connector[i].lock_key);
-
-	kfree(connector);
-	ucsi->connector = NULL;
-	ucsi->ntfy = 0;
-	clear_bit(EVENT_PENDING, &ucsi->flags);
+	ucsi_unregister_ports(ucsi, connector);
 err_reset:
 	memset(&ucsi->cap, 0, sizeof(ucsi->cap));
 	ucsi_reset_ppm(ucsi);
@@ -2222,10 +2216,13 @@ err:
 
 static void ucsi_resume_work(struct work_struct *work)
 {
-	struct ucsi *ucsi = container_of(to_delayed_work(work), struct ucsi, resume_work);
-	struct ucsi_connector *con;
+	struct ucsi *ucsi = container_of(work, struct ucsi, resume_work);
+	struct ucsi_connector *con = READ_ONCE(ucsi->connector);
 	u64 command;
 	int ret;
+
+	if (!con)
+		return;
 
 	/* Restore UCSI notification enable mask after system resume */
 	command = UCSI_SET_NOTIFICATION_ENABLE | ucsi->ntfy;
@@ -2240,26 +2237,16 @@ static void ucsi_resume_work(struct work_struct *work)
 		return;
 	}
 
-	for (con = ucsi->connector; con->port; con++) {
+	for (; con->port; con++) {
 		mutex_lock(&con->lock);
 		ucsi_partner_task(con, ucsi_check_connection, 1, 0);
 		mutex_unlock(&con->lock);
 	}
 }
 
-int ucsi_suspend(struct ucsi *ucsi)
-{
-	/*
-	 * Connector and partner work is frozen before device suspend. Keep
-	 * pending connector and initialization work queued so their state is
-	 * processed after resume.
-	 */
-	return 0;
-}
-EXPORT_SYMBOL_GPL(ucsi_suspend);
-
 int ucsi_resume(struct ucsi *ucsi)
 {
+	guard(spinlock_irqsave)(&ucsi->event_lock);
 	if (ucsi->connector)
 		queue_work(system_freezable_wq, &ucsi->resume_work);
 	return 0;
@@ -2388,6 +2375,7 @@ struct ucsi *ucsi_create(struct device *dev, const struct ucsi_operations *ops)
 	INIT_DELAYED_WORK(&ucsi->resume_work, ucsi_resume_work);
 	INIT_DELAYED_WORK(&ucsi->work, ucsi_init_work);
 	mutex_init(&ucsi->ppm_lock);
+	spin_lock_init(&ucsi->event_lock);
 	init_completion(&ucsi->complete);
 	ucsi->dev = dev;
 	ucsi->ops = ops;
@@ -2431,9 +2419,8 @@ int ucsi_register(struct ucsi *ucsi)
 		UCSI_BCD_GET_MINOR(ucsi->version),
 		UCSI_BCD_GET_SUBMINOR(ucsi->version));
 
+	ucsi->work_count = 0;
 	queue_delayed_work(system_freezable_wq, &ucsi->work, 0);
-
-	ucsi_debugfs_register(ucsi);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(ucsi_register);
@@ -2447,30 +2434,16 @@ EXPORT_SYMBOL_GPL(ucsi_register);
 void ucsi_unregister(struct ucsi *ucsi)
 {
 	u64 cmd = UCSI_SET_NOTIFICATION_ENABLE;
-	int i;
 
 	/* Make sure that we are not in the middle of driver initialization */
 	cancel_delayed_work_sync(&ucsi->work);
-	cancel_delayed_work_sync(&ucsi->resume_work);
-
 	ucsi_debugfs_unregister(ucsi);
+
+	if (ucsi->connector)
+		ucsi_unregister_ports(ucsi, ucsi->connector);
 
 	/* Disable notifications */
 	ucsi->ops->async_control(ucsi, cmd);
-
-	if (ucsi->connector) {
-		for (i = 0; i < ucsi->cap.num_connectors; i++) {
-			cancel_work_sync(&ucsi->connector[i].work);
-			ucsi_unregister_port(&ucsi->connector[i]);
-			lockdep_unregister_key(&ucsi->connector[i].lock_key);
-		}
-
-		kfree(ucsi->connector);
-	}
-
-	ucsi->connector = NULL;
-	ucsi->ntfy = 0;
-	clear_bit(EVENT_PENDING, &ucsi->flags);
 	memset(&ucsi->cap, 0, sizeof(ucsi->cap));
 }
 EXPORT_SYMBOL_GPL(ucsi_unregister);
