@@ -56,6 +56,20 @@ attribute file in that group.
 Driver API
 ----------
 
+System sleep
+~~~~~~~~~~~~
+
+Connection handling must be synchronized with system sleep so new partners,
+cables and alternate modes are not registered below suspended ports. UCSI
+queues connector, partner and initialization work on freezable workqueues.
+Notifications remain pending until thaw, when the current connection state
+is read and acknowledged. Transport command completions remain available
+while the workers drain before suspend.
+
+Charger work must retry a pending UCSI connector event rather than flush its
+worker, which may already be frozen. Pending partner tasks are cancelled and
+freed directly when a port is unregistered.
+
 Registering the ports
 ~~~~~~~~~~~~~~~~~~~~~
 

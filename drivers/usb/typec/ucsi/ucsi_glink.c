@@ -299,6 +299,7 @@ static void pmic_glink_ucsi_notify(struct work_struct *work)
 {
 	struct pmic_glink_ucsi *ucsi = container_of(work, struct pmic_glink_ucsi, notify_work);
 	u32 cci;
+	unsigned long flags;
 	int ret;
 
 	ret = pmic_glink_ucsi_read(ucsi->ucsi, UCSI_CCI, &cci, sizeof(cci));
@@ -307,7 +308,10 @@ static void pmic_glink_ucsi_notify(struct work_struct *work)
 		return;
 	}
 
-	ucsi_notify_common(ucsi->ucsi, cci);
+	spin_lock_irqsave(&ucsi->state_lock, flags);
+	if (ucsi->pd_running && ucsi->ucsi_registered)
+		ucsi_notify_common(ucsi->ucsi, cci);
+	spin_unlock_irqrestore(&ucsi->state_lock, flags);
 }
 
 static void pmic_glink_ucsi_register(struct work_struct *work)
@@ -315,17 +319,35 @@ static void pmic_glink_ucsi_register(struct work_struct *work)
 	struct pmic_glink_ucsi *ucsi = container_of(work, struct pmic_glink_ucsi, register_work);
 	unsigned long flags;
 	bool pd_running;
+	bool registered;
+	int ret;
 
-	spin_lock_irqsave(&ucsi->state_lock, flags);
-	pd_running = ucsi->pd_running;
-	spin_unlock_irqrestore(&ucsi->state_lock, flags);
+	for (;;) {
+		spin_lock_irqsave(&ucsi->state_lock, flags);
+		pd_running = ucsi->pd_running;
+		registered = ucsi->ucsi_registered;
+		spin_unlock_irqrestore(&ucsi->state_lock, flags);
 
-	if (!ucsi->ucsi_registered && pd_running) {
-		ucsi_register(ucsi->ucsi);
+		if (pd_running == registered)
+			return;
+
+		if (registered) {
+			spin_lock_irqsave(&ucsi->state_lock, flags);
+			ucsi->ucsi_registered = false;
+			spin_unlock_irqrestore(&ucsi->state_lock, flags);
+			cancel_work_sync(&ucsi->notify_work);
+			ucsi_unregister(ucsi->ucsi);
+			continue;
+		}
+
+		ret = ucsi_register(ucsi->ucsi);
+		if (ret) {
+			dev_err(ucsi->dev, "failed to register UCSI interface: %d\n", ret);
+			return;
+		}
+		spin_lock_irqsave(&ucsi->state_lock, flags);
 		ucsi->ucsi_registered = true;
-	} else if (ucsi->ucsi_registered && !pd_running) {
-		ucsi_unregister(ucsi->ucsi);
-		ucsi->ucsi_registered = false;
+		spin_unlock_irqrestore(&ucsi->state_lock, flags);
 	}
 }
 
@@ -342,6 +364,7 @@ static void pmic_glink_ucsi_callback(const void *data, size_t len, void *priv)
 		pmic_glink_ucsi_write_ack(ucsi, data, len);
 		break;
 	case UC_UCSI_USBC_NOTIFY_IND:
+		/* Command completions must remain live while state work freezes. */
 		schedule_work(&ucsi->notify_work);
 		break;
 	}
@@ -355,7 +378,7 @@ static void pmic_glink_ucsi_pdr_notify(void *priv, int state)
 	spin_lock_irqsave(&ucsi->state_lock, flags);
 	ucsi->pd_running = (state == SERVREG_SERVICE_STATE_UP);
 	spin_unlock_irqrestore(&ucsi->state_lock, flags);
-	schedule_work(&ucsi->register_work);
+	queue_work(system_freezable_wq, &ucsi->register_work);
 }
 
 static void pmic_glink_ucsi_destroy(void *data)
@@ -477,7 +500,12 @@ static void pmic_glink_ucsi_remove(struct auxiliary_device *adev)
 
 	/* register_work may have unregistered the instance already */
 	if (ucsi->ucsi_registered) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&ucsi->state_lock, flags);
 		ucsi->ucsi_registered = false;
+		spin_unlock_irqrestore(&ucsi->state_lock, flags);
+		cancel_work_sync(&ucsi->notify_work);
 		ucsi_unregister(ucsi->ucsi);
 	}
 }
