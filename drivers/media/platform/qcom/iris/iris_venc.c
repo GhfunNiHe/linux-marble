@@ -571,6 +571,17 @@ static int iris_venc_set_vpu2_props(struct iris_inst *inst)
 	int ret;
 
 	for (i = 0; i < ARRAY_SIZE(iris_venc_vpu2_props); i++) {
+		/*
+		 * BLUR_TYPES was captured from an AVC session. With HEVC and CBR
+		 * rate control it makes the firmware overshoot the target and drop
+		 * frames, so leave the property at its firmware default.
+		 */
+		if (inst->codec == V4L2_PIX_FMT_HEVC &&
+		    iris_venc_vpu2_props[i].id == 0x0300014e &&
+		    (inst->hfi_rc_type == HFI_RC_CBR_CFR ||
+		     inst->hfi_rc_type == HFI_RC_CBR_VFR))
+			continue;
+
 		when = iris_venc_vpu2_props[i].when;
 		if ((when & VPU2_PROP_H264_ONLY && !h264) ||
 		    (when & VPU2_PROP_VBR_ONLY && !vbr))
