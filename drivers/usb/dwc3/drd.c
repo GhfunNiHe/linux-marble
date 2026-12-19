@@ -61,7 +61,7 @@ static irqreturn_t dwc3_otg_thread_irq(int irq, void *_dwc)
 
 	spin_unlock(&dwc->lock);
 
-	dwc3_set_mode(dwc, DWC3_GCTL_PRTCAP_OTG);
+	dwc3_set_mode(dwc, DWC3_GCTL_PRTCAP_OTG, USB_ROLE_NONE);
 
 	return IRQ_HANDLED;
 }
@@ -427,7 +427,8 @@ static void dwc3_drd_update(struct dwc3 *dwc)
 			id = 0;
 		dwc3_set_mode(dwc, id ?
 			      DWC3_GCTL_PRTCAP_HOST :
-			      DWC3_GCTL_PRTCAP_DEVICE);
+			      DWC3_GCTL_PRTCAP_DEVICE,
+			      id ? USB_ROLE_HOST : USB_ROLE_DEVICE);
 	}
 }
 
@@ -439,8 +440,7 @@ static int dwc3_drd_notifier(struct notifier_block *nb,
 	enum usb_role role = mode == DWC3_GCTL_PRTCAP_HOST ?
 				     USB_ROLE_HOST : USB_ROLE_DEVICE;
 
-	dwc3_pre_set_role(dwc, role);
-	dwc3_set_mode(dwc, mode);
+	dwc3_set_mode(dwc, mode, role);
 
 	return NOTIFY_DONE;
 }
@@ -468,8 +468,7 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw,
 		break;
 	}
 
-	dwc3_pre_set_role(dwc, role);
-	dwc3_set_mode(dwc, mode);
+	dwc3_set_mode(dwc, mode, role);
 	return 0;
 }
 
@@ -513,7 +512,8 @@ static int dwc3_setup_role_switch(struct dwc3 *dwc)
 		dwc->role_switch_default_mode = USB_DR_MODE_PERIPHERAL;
 		mode = DWC3_GCTL_PRTCAP_DEVICE;
 	}
-	dwc3_set_mode(dwc, mode);
+	dwc3_set_mode(dwc, mode, mode == DWC3_GCTL_PRTCAP_HOST ?
+		      USB_ROLE_HOST : USB_ROLE_DEVICE);
 
 	dwc3_role_switch.fwnode = dev_fwnode(dwc->dev);
 	dwc3_role_switch.set = dwc3_usb_role_switch_set;
@@ -587,7 +587,7 @@ int dwc3_drd_init(struct dwc3 *dwc)
 		}
 
 		dwc3_otg_init(dwc);
-		dwc3_set_mode(dwc, DWC3_GCTL_PRTCAP_OTG);
+		dwc3_set_mode(dwc, DWC3_GCTL_PRTCAP_OTG, USB_ROLE_NONE);
 	}
 
 	return 0;
