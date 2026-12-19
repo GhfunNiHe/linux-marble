@@ -6,7 +6,6 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
-#include <linux/suspend.h>
 #include <linux/usb/gadget.h>
 #include <linux/usb/qcom_mipps.h>
 
@@ -186,13 +185,6 @@ static int check_udc_idle(struct ucsi_connector *con)
 	return idle ? 0 : -EBUSY;
 }
 
-/* A queued connector change can belong to a replacement partner. */
-static void drain_port_event(struct ucsi_connector *con)
-{
-	if (test_bit(EVENT_PENDING, &con->ucsi->flags))
-		flush_work(&con->work);
-}
-
 /* Wait for both the negotiated PD role and the asynchronous DWC3 role. */
 static int set_role(struct ucsi_connector *con, u64 attachment, bool host,
 		    bool *swapped)
@@ -204,7 +196,6 @@ static int set_role(struct ucsi_connector *con, u64 attachment, bool host,
 	u64 command;
 	int ret;
 
-	drain_port_event(con);
 	mutex_lock(&con->lock);
 	if (test_bit(EVENT_PENDING, &con->ucsi->flags)) {
 		ret = -EAGAIN;
@@ -280,10 +271,6 @@ static int change_role(struct device *glink, u64 attachment, bool host,
 int qcom_mipps_port_host(struct device *glink, u64 attachment, bool *swapped)
 {
 	*swapped = false;
-
-	if (pm_suspend_target_state != PM_SUSPEND_ON)
-		return -EBUSY;
-
 	return change_role(glink, attachment, true, swapped);
 }
 EXPORT_SYMBOL_GPL(qcom_mipps_port_host);
@@ -303,23 +290,26 @@ int qcom_mipps_port_run(struct device *glink, u64 attachment,
 
 	if (!attachment)
 		return -EINVAL;
-	if (pm_suspend_target_state != PM_SUSPEND_ON)
-		return -EBUSY;
 	down_read(&port_lifetime);
 	con = port_for(glink);
 	if (con) {
 		mutex_lock(&role_lock);
-		drain_port_event(con);
 		mutex_lock(&con->lock);
+		/* Retry after connector work; it may be frozen for system sleep. */
+		if (test_bit(EVENT_PENDING, &con->ucsi->flags)) {
+			ret = -EAGAIN;
+			goto out_unlock;
+		}
 		ret = snapshot(con, attachment, &state);
 		if (!ret && state.usb_data)
 			ret = -EBUSY;
-		if (!ret && (test_bit(EVENT_PENDING, &con->ucsi->flags) ||
-			     !state.host || !con->usb_role_sw ||
-		    usb_role_switch_get_role(con->usb_role_sw) != USB_ROLE_HOST))
+		if (!ret && (!state.host || !con->usb_role_sw))
+			ret = -EAGAIN;
+		if (!ret && usb_role_switch_get_role(con->usb_role_sw) != USB_ROLE_HOST)
 			ret = -EAGAIN;
 		if (!ret)
 			ret = fn(data);
+out_unlock:
 		mutex_unlock(&con->lock);
 		mutex_unlock(&role_lock);
 	}
