@@ -417,6 +417,7 @@ struct qcom_battmgr {
 	bool mipps_enabled;
 	bool mipps_tried_swap;
 	bool mipps_kept_host;
+	unsigned long mipps_restore_until;
 
 	/*
 	 * @lock is used to prevent concurrent power supply requests to the
@@ -2169,6 +2170,20 @@ static int mipps_candidate(struct qcom_battmgr *bm)
 	return pdo && pdo != U32_MAX ? 0 : -EAGAIN;
 }
 
+static void mipps_restore_role(struct qcom_battmgr *bm)
+{
+	int ret;
+
+	ret = qcom_mipps_port_restore(bm->dev->parent, bm->mipps_attachment);
+	if (ret == -EAGAIN && time_before(jiffies, bm->mipps_restore_until)) {
+		mipps_queue(bm, msecs_to_jiffies(250));
+		return;
+	}
+	bm->mipps_restore_until = 0;
+	if (ret && ret != -ENOTCONN && ret != -ESTALE)
+		dev_warn(bm->dev, "MiPPS could not restore USB device role (%d)\n", ret);
+}
+
 static int mipps_authenticate(struct qcom_battmgr *bm, u32 *adapter_id)
 {
 	struct qcom_mipps_port port;
@@ -2239,10 +2254,8 @@ finish:
 		if (discovered)
 			mipps_write(bm, XM_PD_VERIFIED, false);
 		if (swapped) {
-			clear = qcom_mipps_port_restore(bm->dev->parent, bm->mipps_attachment);
-			if (clear && clear != -ENOTCONN && clear != -ESTALE)
-				dev_warn(bm->dev, "MiPPS could not restore USB device role (%d)\n",
-					 clear);
+			bm->mipps_restore_until = jiffies + 5 * HZ;
+			mipps_restore_role(bm);
 		}
 	}
 	return ret;
@@ -2274,7 +2287,13 @@ static void qcom_battmgr_mipps_work(struct work_struct *work)
 		bm->mipps_attempts = 0;
 		bm->mipps_tried_swap = false;
 		bm->mipps_kept_host = false;
+		bm->mipps_restore_until = 0;
 		bm->mipps_settle_until = jiffies + 12 * HZ;
+	}
+	/* A pending connector event can delay rollback past the last attempt. */
+	if (bm->mipps_restore_until) {
+		mipps_restore_role(bm);
+		return;
 	}
 	if (bm->mipps_attempts >= 2)
 		return;
@@ -2318,7 +2337,7 @@ static void qcom_battmgr_mipps_stop(void *data)
 	spin_unlock_irqrestore(&bm->xm_lock, flags);
 	qcom_mipps_unregister_notifier(&bm->mipps_nb);
 	cancel_delayed_work_sync(&bm->mipps_work);
-	if (bm->mipps_kept_host && mipps_same_service(bm))
+	if ((bm->mipps_kept_host || bm->mipps_restore_until) && mipps_same_service(bm))
 		qcom_mipps_port_restore(bm->dev->parent, bm->mipps_attachment);
 }
 
