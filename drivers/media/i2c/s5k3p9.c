@@ -28,7 +28,9 @@
 #define S5K3P9_MODE_STANDBY		0x00
 #define S5K3P9_MODE_STREAMING		0x01
 #define S5K3P9_REG_ORIENTATION		CCI_REG8(0x0101)
-#define S5K3P9_ORIENTATION		0x03
+/* With both flips disabled, the binned mode outputs GRBG. */
+#define S5K3P9_ORIENTATION		0x00
+#define S5K3P9_MBUS_CODE		MEDIA_BUS_FMT_SGRBG10_1X10
 #define S5K3P9_REG_GROUP_HOLD		CCI_REG8(0x0104)
 #define S5K3P9_REG_EXPOSURE		CCI_REG16(0x0202)
 #define S5K3P9_REG_ANALOG_GAIN		CCI_REG16(0x0204)
@@ -812,7 +814,7 @@ static void s5k3p9_fill_format(struct v4l2_mbus_framefmt *fmt)
 {
 	fmt->width = S5K3P9_WIDTH;
 	fmt->height = S5K3P9_HEIGHT;
-	fmt->code = MEDIA_BUS_FMT_SGBRG10_1X10;
+	fmt->code = S5K3P9_MBUS_CODE;
 	fmt->field = V4L2_FIELD_NONE;
 	fmt->colorspace = V4L2_COLORSPACE_RAW;
 	fmt->ycbcr_enc = V4L2_YCBCR_ENC_601;
@@ -827,7 +829,7 @@ static int s5k3p9_enum_mbus_code(struct v4l2_subdev *sd,
 	if (code->index)
 		return -EINVAL;
 
-	code->code = MEDIA_BUS_FMT_SGBRG10_1X10;
+	code->code = S5K3P9_MBUS_CODE;
 
 	return 0;
 }
@@ -836,7 +838,7 @@ static int s5k3p9_enum_frame_size(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_state *state,
 				  struct v4l2_subdev_frame_size_enum *fse)
 {
-	if (fse->index || fse->code != MEDIA_BUS_FMT_SGBRG10_1X10)
+	if (fse->index || fse->code != S5K3P9_MBUS_CODE)
 		return -EINVAL;
 
 	fse->min_width = S5K3P9_WIDTH;
