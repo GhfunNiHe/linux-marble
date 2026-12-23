@@ -1700,9 +1700,17 @@
 &cci0_i2c1 {
 	clock-frequency = <400000>;
 
+	cam_wide_lens: camera-lens@c {
+		compatible = "giantec,gt9764";
+		reg = <0x0c>;
+		vio-supply = <&pm8450_l4>;
+		vdd-supply = <&pm8008j_l6>;
+	};
+
 	camera@10 {
 		compatible = "ovti,ov64b40";
 		reg = <0x10>;
+		lens-focus = <&cam_wide_lens>;
 
 		clocks = <&camcc CAM_CC_MCLK2_CLK>;
 		assigned-clocks = <&camcc CAM_CC_MCLK2_CLK>;

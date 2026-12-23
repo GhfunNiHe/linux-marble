@@ -985,6 +985,17 @@ config VIDEO_DW9807_VCM
 	  capability. This is designed for linear control of
 	  voice coil motors, controlled via I2C serial interface.
 
+config VIDEO_GT9764
+	tristate "Giantec GT9764 lens voice coil support"
+	select V4L2_CCI_I2C
+	help
+	  Say Y here to control a Giantec GT9764 lens actuator over I2C.
+	  The driver exposes its 10-bit position through the V4L2 absolute
+	  focus control on a lens subdevice.
+
+	  To build this driver as a module, choose M here. The module
+	  will be called gt9764.
+
 endif
 
 menu "Flash devices"
