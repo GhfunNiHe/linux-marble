@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/i2c/giantec,gt9764.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Giantec GT9764 Voice Coil Motor Lens Controller
+
+maintainers:
+  - GhfunNiHe <131235947+GhfunNiHe@users.noreply.github.com>
+
+description:
+  The GT9764 controls a lens voice coil motor with a 10-bit DAC over I2C.
+  The image sensor references the controller through its lens-focus property.
+
+properties:
+  compatible:
+    const: giantec,gt9764
+
+  reg:
+    maxItems: 1
+
+  vdd-supply:
+    description: Lens actuator power supply.
+
+  vio-supply:
+    description: Shared camera control bus I/O supply.
+
+required:
+  - compatible
+  - reg
+  - vdd-supply
+
+additionalProperties: false
+
+examples:
+  - |
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        camera-lens@c {
+            compatible = "giantec,gt9764";
+            reg = <0x0c>;
+            vdd-supply = <&vreg_vaf>;
+            vio-supply = <&vreg_1v8>;
+        };
+    };
+...
