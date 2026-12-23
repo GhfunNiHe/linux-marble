@@ -2,11 +2,10 @@
 /*
  * OmniVision OV64B40 image sensor driver by dianqk <dianqk@dianqk.net>
  *
- * One fixed mode: 4624x3472 RAW10 (2x2 binned), about 30 fps, three
- * C-PHY trios at 1.684 Gsps from a 19.2 MHz MCLK. The register tables are
- * the vendor sequences of a production camera module (Xiaomi Redmi Note
- * 12 Turbo wide camera); the per-module calibration blocks the vendor
- * loads from the module EEPROM are not written.
+ * RAW10 at 4624x3472 (2x2 binning, 30 fps) or 1920x1080 (4x4 binning,
+ * 60 fps), three C-PHY trios at 1.684 Gsps from a 19.2 MHz MCLK.
+ * The tables come from the Xiaomi Redmi Note 12 Turbo wide camera.
+ * Per-module calibration blocks from the EEPROM are not written.
  */
 #include <linux/clk.h>
 #include <linux/delay.h>
@@ -14,10 +13,12 @@
 #include <linux/i2c.h>
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
+#include <linux/property.h>
 #include <linux/regulator/consumer.h>
 #include <linux/units.h>
 
 #include <media/v4l2-cci.h>
+#include <media/v4l2-common.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-fwnode.h>
 #include <media/v4l2-subdev.h>
@@ -60,7 +61,7 @@
  */
 #define OV64B40_MIN_OFF_MS		1200
 
-/* Pixel array addressed by the mode (0x3800-0x3807), binned 2x2. */
+/* Native array before cropping (0x3800-0x3807) and binning. */
 #define OV64B40_NATIVE_WIDTH		9280
 #define OV64B40_NATIVE_HEIGHT		6976
 #define OV64B40_WIDTH			4624
@@ -2104,6 +2105,230 @@ static const struct cci_reg_sequence ov64b40_mode_regs[] = {
 	{ CCI_REG8(0x3046), 0x01 },
 };
 
+/* Ofilm OV64B40 wide, 1920x1080 RAW10 at 120 fps before VBLANK. */
+static const struct cci_reg_sequence ov64b40_1080p_regs[] = {
+	{ CCI_REG8(0x0325), 0xe0 },
+	{ CCI_REG8(0x0326), 0xc4 },
+	{ CCI_REG8(0x0327), 0x04 },
+	{ CCI_REG8(0x032f), 0xc1 },
+	{ CCI_REG8(0x3400), 0x04 },
+	{ CCI_REG8(0x340c), 0x00 },
+	{ CCI_REG8(0x340d), 0x00 },
+	{ CCI_REG8(0x3500), 0x00 },
+	{ CCI_REG8(0x3501), 0x09 },
+	{ CCI_REG8(0x3502), 0x64 },
+	{ CCI_REG8(0x3608), 0x8a },
+	{ CCI_REG8(0x360b), 0x58 },
+	{ CCI_REG8(0x360d), 0x05 },
+	{ CCI_REG8(0x3622), 0x10 },
+	{ CCI_REG8(0x3623), 0x0c },
+	{ CCI_REG8(0x3659), 0x6a },
+	{ CCI_REG8(0x3684), 0x81 },
+	{ CCI_REG8(0x3696), 0x11 },
+	{ CCI_REG8(0x3701), 0x20 },
+	{ CCI_REG8(0x3702), 0x30 },
+	{ CCI_REG8(0x3709), 0x98 },
+	{ CCI_REG8(0x3712), 0x50 },
+	{ CCI_REG8(0x3714), 0x61 },
+	{ CCI_REG8(0x3723), 0x00 },
+	{ CCI_REG8(0x3724), 0x40 },
+	{ CCI_REG8(0x3770), 0x0e },
+	{ CCI_REG8(0x3774), 0x0f },
+	{ CCI_REG8(0x3791), 0x2a },
+	{ CCI_REG8(0x3797), 0x64 },
+	{ CCI_REG8(0x379c), 0x14 },
+	{ CCI_REG8(0x379d), 0x14 },
+	{ CCI_REG8(0x3800), 0x03 },
+	{ CCI_REG8(0x3801), 0x00 },
+	{ CCI_REG8(0x3802), 0x05 },
+	{ CCI_REG8(0x3803), 0x20 },
+	{ CCI_REG8(0x3804), 0x21 },
+	{ CCI_REG8(0x3805), 0x3f },
+	{ CCI_REG8(0x3806), 0x16 },
+	{ CCI_REG8(0x3807), 0x1f },
+	{ CCI_REG8(0x3808), 0x07 },
+	{ CCI_REG8(0x3809), 0x80 },
+	{ CCI_REG8(0x380a), 0x04 },
+	{ CCI_REG8(0x380b), 0x38 },
+	{ CCI_REG8(0x380c), 0x01 },
+	{ CCI_REG8(0x380d), 0x80 },
+	{ CCI_REG8(0x380e), 0x09 },
+	{ CCI_REG8(0x380f), 0xc4 },
+	{ CCI_REG8(0x3811), 0x09 },
+	{ CCI_REG8(0x3813), 0x04 },
+	{ CCI_REG8(0x3815), 0x31 },
+	{ CCI_REG8(0x381a), 0x04 },
+	{ CCI_REG8(0x381b), 0xde },
+	{ CCI_REG8(0x381c), 0x01 },
+	{ CCI_REG8(0x381d), 0x80 },
+	{ CCI_REG8(0x3820), 0x43 },
+	{ CCI_REG8(0x3821), 0x15 },
+	{ CCI_REG8(0x3822), 0x00 },
+	{ CCI_REG8(0x3823), 0x04 },
+	{ CCI_REG8(0x3824), 0x01 },
+	{ CCI_REG8(0x3825), 0x80 },
+	{ CCI_REG8(0x3826), 0x04 },
+	{ CCI_REG8(0x3827), 0xde },
+	{ CCI_REG8(0x3830), 0x03 },
+	{ CCI_REG8(0x3837), 0x04 },
+	{ CCI_REG8(0x3840), 0x00 },
+	{ CCI_REG8(0x384c), 0x01 },
+	{ CCI_REG8(0x384d), 0x80 },
+	{ CCI_REG8(0x3889), 0x00 },
+	{ CCI_REG8(0x388b), 0x00 },
+	{ CCI_REG8(0x388c), 0x00 },
+	{ CCI_REG8(0x388d), 0x00 },
+	{ CCI_REG8(0x388e), 0x00 },
+	{ CCI_REG8(0x388f), 0x00 },
+	{ CCI_REG8(0x3894), 0x00 },
+	{ CCI_REG8(0x3909), 0xde },
+	{ CCI_REG8(0x390f), 0x54 },
+	{ CCI_REG8(0x3920), 0x88 },
+	{ CCI_REG8(0x3921), 0x00 },
+	{ CCI_REG8(0x3924), 0x84 },
+	{ CCI_REG8(0x3925), 0x0e },
+	{ CCI_REG8(0x3926), 0xae },
+	{ CCI_REG8(0x3973), 0x02 },
+	{ CCI_REG8(0x3978), 0x02 },
+	{ CCI_REG8(0x399b), 0x30 },
+	{ CCI_REG8(0x39af), 0x10 },
+	{ CCI_REG8(0x39b7), 0x10 },
+	{ CCI_REG8(0x39bf), 0x10 },
+	{ CCI_REG8(0x39cd), 0x10 },
+	{ CCI_REG8(0x39ce), 0x20 },
+	{ CCI_REG8(0x39cf), 0x2b },
+	{ CCI_REG8(0x39d0), 0x2b },
+	{ CCI_REG8(0x39d2), 0x13 },
+	{ CCI_REG8(0x39d3), 0x23 },
+	{ CCI_REG8(0x39d4), 0x30 },
+	{ CCI_REG8(0x39d5), 0x30 },
+	{ CCI_REG8(0x39fd), 0x01 },
+	{ CCI_REG8(0x39f5), 0x04 },
+	{ CCI_REG8(0x39f6), 0x0f },
+	{ CCI_REG8(0x39f7), 0x00 },
+	{ CCI_REG8(0x39f8), 0x00 },
+	{ CCI_REG8(0x39f9), 0x00 },
+	{ CCI_REG8(0x39ff), 0x00 },
+	{ CCI_REG8(0x3a01), 0x03 },
+	{ CCI_REG8(0x3a03), 0x00 },
+	{ CCI_REG8(0x3a05), 0x05 },
+	{ CCI_REG8(0x3a2d), 0x00 },
+	{ CCI_REG8(0x3a2e), 0x08 },
+	{ CCI_REG8(0x3a2f), 0x30 },
+	{ CCI_REG8(0x3a30), 0x30 },
+	{ CCI_REG8(0x3a4b), 0x09 },
+	{ CCI_REG8(0x3a4c), 0x0c },
+	{ CCI_REG8(0x3a4d), 0x0c },
+	{ CCI_REG8(0x3a4e), 0x0c },
+	{ CCI_REG8(0x3a4f), 0x09 },
+	{ CCI_REG8(0x3a50), 0x0c },
+	{ CCI_REG8(0x3a51), 0x0c },
+	{ CCI_REG8(0x3a52), 0x0c },
+	{ CCI_REG8(0x3a57), 0x00 },
+	{ CCI_REG8(0x3a58), 0x10 },
+	{ CCI_REG8(0x3a59), 0x01 },
+	{ CCI_REG8(0x3a5a), 0x01 },
+	{ CCI_REG8(0x3a73), 0x13 },
+	{ CCI_REG8(0x3a74), 0x10 },
+	{ CCI_REG8(0x3a75), 0x0b },
+	{ CCI_REG8(0x3a76), 0x00 },
+	{ CCI_REG8(0x3a77), 0x13 },
+	{ CCI_REG8(0x3a78), 0x10 },
+	{ CCI_REG8(0x3a79), 0x0b },
+	{ CCI_REG8(0x3a7a), 0x00 },
+	{ CCI_REG8(0x3a7d), 0x80 },
+	{ CCI_REG8(0x4016), 0x07 },
+	{ CCI_REG8(0x4018), 0x03 },
+	{ CCI_REG8(0x401f), 0x08 },
+	{ CCI_REG8(0x4542), 0x00 },
+	{ CCI_REG8(0x4543), 0x00 },
+	{ CCI_REG8(0x4544), 0x00 },
+	{ CCI_REG8(0x45c0), 0x60 },
+	{ CCI_REG8(0x45cb), 0x30 },
+	{ CCI_REG8(0x4602), 0x00 },
+	{ CCI_REG8(0x4603), 0x15 },
+	{ CCI_REG8(0x460b), 0x03 },
+	{ CCI_REG8(0x4641), 0x00 },
+	{ CCI_REG8(0x4643), 0x04 },
+	{ CCI_REG8(0x480e), 0x00 },
+	{ CCI_REG8(0x4916), 0x07 },
+	{ CCI_REG8(0x4918), 0x03 },
+	{ CCI_REG8(0x491f), 0x08 },
+	{ CCI_REG8(0x4a16), 0x07 },
+	{ CCI_REG8(0x4a18), 0x03 },
+	{ CCI_REG8(0x4a1f), 0x08 },
+	{ CCI_REG8(0x5000), 0xf5 },
+	{ CCI_REG8(0x5001), 0x83 },
+	{ CCI_REG8(0x5002), 0x37 },
+	{ CCI_REG8(0x5068), 0x02 },
+	{ CCI_REG8(0x5180), 0xc1 },
+	{ CCI_REG8(0x51b0), 0x10 },
+	{ CCI_REG8(0x51d2), 0xef },
+	{ CCI_REG8(0x51d9), 0x08 },
+	{ CCI_REG8(0x51de), 0x00 },
+	{ CCI_REG8(0x51df), 0x04 },
+	{ CCI_REG8(0x51e0), 0x02 },
+	{ CCI_REG8(0x51e1), 0x06 },
+	{ CCI_REG8(0x5202), 0x06 },
+	{ CCI_REG8(0x5203), 0xd0 },
+	{ CCI_REG8(0x5205), 0x18 },
+	{ CCI_REG8(0x5207), 0x0c },
+	{ CCI_REG8(0x5208), 0x11 },
+	{ CCI_REG8(0x5209), 0xf0 },
+	{ CCI_REG8(0x520a), 0x06 },
+	{ CCI_REG8(0x520b), 0xb8 },
+	{ CCI_REG8(0x520d), 0x0c },
+	{ CCI_REG8(0x5250), 0x06 },
+	{ CCI_REG8(0x5331), 0x02 },
+	{ CCI_REG8(0x5332), 0x42 },
+	{ CCI_REG8(0x5333), 0x24 },
+	{ CCI_REG8(0x5480), 0xc1 },
+	{ CCI_REG8(0x54d2), 0xef },
+	{ CCI_REG8(0x5550), 0x06 },
+	{ CCI_REG8(0x5780), 0xc1 },
+	{ CCI_REG8(0x57d2), 0xef },
+	{ CCI_REG8(0x5850), 0x06 },
+	{ CCI_REG8(0x0305), 0x5e },
+	{ CCI_REG8(0x0307), 0x00 },
+	{ CCI_REG8(0x0316), 0x6b },
+	{ CCI_REG8(0x4837), 0x08 },
+	{ CCI_REG8(0x3046), 0x01 },
+};
+
+struct ov64b40_mode {
+	u32 width;
+	u32 height;
+	u32 line_length;
+	u32 frame_length;
+	s64 pixel_rate;
+	struct v4l2_rect crop;
+	const struct cci_reg_sequence *regs;
+	unsigned int num_regs;
+};
+
+static const struct ov64b40_mode ov64b40_modes[] = {
+	{
+		.width = OV64B40_WIDTH,
+		.height = OV64B40_HEIGHT,
+		.line_length = OV64B40_LINE_LENGTH,
+		.frame_length = OV64B40_FRAME_LENGTH,
+		.pixel_rate = OV64B40_PIXEL_RATE,
+		.crop = { 0, 0, OV64B40_NATIVE_WIDTH, OV64B40_NATIVE_HEIGHT },
+		.regs = ov64b40_mode_regs,
+		.num_regs = ARRAY_SIZE(ov64b40_mode_regs),
+	}, {
+		.width = 1920,
+		.height = 1080,
+		/* HTS counts groups of ten pixels. Double VTS for 60 fps. */
+		.line_length = 384 * 10,
+		.frame_length = 2500 * 2,
+		.pixel_rate = 1152000000,
+		.crop = { 768, 1312, 7744, 4352 },
+		.regs = ov64b40_1080p_regs,
+		.num_regs = ARRAY_SIZE(ov64b40_1080p_regs),
+	},
+};
+
 /* Written after streaming has started. */
 static const struct cci_reg_sequence ov64b40_post_stream_regs[] = {
 	{ CCI_REG8(0x3019), 0xd2 },
@@ -2112,6 +2337,7 @@ static const struct cci_reg_sequence ov64b40_post_stream_regs[] = {
 
 struct ov64b40 {
 	struct device *dev;
+	struct device *lens;
 	struct regmap *regmap;
 	struct clk *mclk;
 	struct gpio_desc *reset_gpio;
@@ -2123,8 +2349,12 @@ struct ov64b40 {
 	struct v4l2_ctrl_handler ctrls;
 	struct v4l2_ctrl *exposure;
 	struct v4l2_ctrl *vblank;
+	struct v4l2_ctrl *hblank;
+	struct v4l2_ctrl *pixel_rate;
+	const struct ov64b40_mode *mode;
 
 	ktime_t power_off_time;
+	bool lens_active;
 };
 
 static inline struct ov64b40 *to_ov64b40(struct v4l2_subdev *sd)
@@ -2139,7 +2369,8 @@ static int ov64b40_set_ctrl(struct v4l2_ctrl *ctrl)
 
 	if (ctrl->id == V4L2_CID_VBLANK) {
 		/* Keep the exposure within the new frame length. */
-		u32 max = OV64B40_HEIGHT + ctrl->val - OV64B40_EXPOSURE_MARGIN;
+		u32 max = ov64b40->mode->height + ctrl->val -
+			  OV64B40_EXPOSURE_MARGIN;
 
 		ret = __v4l2_ctrl_modify_range(ov64b40->exposure,
 					       ov64b40->exposure->minimum, max,
@@ -2167,7 +2398,7 @@ static int ov64b40_set_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_VBLANK:
 		cci_write(ov64b40->regmap, OV64B40_REG_VTS_HIGH, 0, &ret);
 		cci_write(ov64b40->regmap, OV64B40_REG_VTS,
-			  OV64B40_HEIGHT + ctrl->val, &ret);
+			  ov64b40->mode->height + ctrl->val, &ret);
 		break;
 	case V4L2_CID_TEST_PATTERN:
 		cci_write(ov64b40->regmap, OV64B40_REG_TEST_PATTERN,
@@ -2195,11 +2426,12 @@ static const s64 ov64b40_link_freq = OV64B40_LINK_FREQ;
 
 static int ov64b40_init_controls(struct ov64b40 *ov64b40)
 {
+	const struct ov64b40_mode *mode = ov64b40->mode;
 	struct v4l2_ctrl_handler *hdl = &ov64b40->ctrls;
 	struct v4l2_fwnode_device_properties props;
 	struct v4l2_ctrl *ctrl;
-	u32 hblank = OV64B40_LINE_LENGTH - OV64B40_WIDTH;
-	u32 vblank = OV64B40_FRAME_LENGTH - OV64B40_HEIGHT;
+	u32 hblank = mode->line_length - mode->width;
+	u32 vblank = mode->frame_length - mode->height;
 	int ret;
 
 	ret = v4l2_fwnode_device_parse(ov64b40->dev, &props);
@@ -2213,23 +2445,24 @@ static int ov64b40_init_controls(struct ov64b40 *ov64b40)
 	if (ctrl)
 		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
-	v4l2_ctrl_new_std(hdl, NULL, V4L2_CID_PIXEL_RATE, OV64B40_PIXEL_RATE,
-			  OV64B40_PIXEL_RATE, 1, OV64B40_PIXEL_RATE);
+	ov64b40->pixel_rate = v4l2_ctrl_new_std(hdl, NULL, V4L2_CID_PIXEL_RATE,
+						mode->pixel_rate, mode->pixel_rate,
+						1, mode->pixel_rate);
 
-	ctrl = v4l2_ctrl_new_std(hdl, NULL, V4L2_CID_HBLANK, hblank, hblank, 1,
-				 hblank);
-	if (ctrl)
-		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	ov64b40->hblank = v4l2_ctrl_new_std(hdl, NULL, V4L2_CID_HBLANK,
+					    hblank, hblank, 1, hblank);
+	if (ov64b40->hblank)
+		ov64b40->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
 	ov64b40->vblank = v4l2_ctrl_new_std(hdl, &ov64b40_ctrl_ops,
 					    V4L2_CID_VBLANK, vblank,
 					    OV64B40_FRAME_LENGTH_MAX -
-					    OV64B40_HEIGHT, 1, vblank);
+					    mode->height, 1, vblank);
 
 	ov64b40->exposure = v4l2_ctrl_new_std(hdl, &ov64b40_ctrl_ops,
 					      V4L2_CID_EXPOSURE,
 					      OV64B40_EXPOSURE_MIN,
-					      OV64B40_FRAME_LENGTH -
+					      mode->frame_length -
 					      OV64B40_EXPOSURE_MARGIN,
 					      1, OV64B40_EXPOSURE_DEFAULT);
 
@@ -2300,8 +2533,8 @@ static int ov64b40_enable_streams(struct v4l2_subdev *sd,
 	ret = cci_multi_reg_write(ov64b40->regmap, ov64b40_init_regs,
 				  ARRAY_SIZE(ov64b40_init_regs), NULL);
 	if (!ret)
-		ret = cci_multi_reg_write(ov64b40->regmap, ov64b40_mode_regs,
-					  ARRAY_SIZE(ov64b40_mode_regs), NULL);
+		ret = cci_multi_reg_write(ov64b40->regmap, ov64b40->mode->regs,
+					  ov64b40->mode->num_regs, NULL);
 	if (!ret)
 		ret = cci_write(ov64b40->regmap, OV64B40_REG_DIGITAL_GAIN,
 				OV64B40_DGTL_GAIN_DEFAULT, NULL);
@@ -2325,6 +2558,15 @@ static int ov64b40_enable_streams(struct v4l2_subdev *sd,
 		goto err_rpm_put;
 	}
 
+	/* The lens shares the sensor's CCI I/O supply. */
+	if (ov64b40->lens) {
+		ret = pm_runtime_resume_and_get(ov64b40->lens);
+		if (ret < 0)
+			dev_warn(ov64b40->dev, "failed to power focus lens: %d\n", ret);
+		else
+			ov64b40->lens_active = true;
+	}
+
 	return 0;
 
 err_init:
@@ -2332,6 +2574,15 @@ err_init:
 err_rpm_put:
 	pm_runtime_put_autosuspend(ov64b40->dev);
 	return ret;
+}
+
+static void ov64b40_release_lens(struct ov64b40 *ov64b40)
+{
+	if (!ov64b40->lens_active)
+		return;
+
+	pm_runtime_put_sync_suspend(ov64b40->lens);
+	ov64b40->lens_active = false;
 }
 
 static int ov64b40_disable_streams(struct v4l2_subdev *sd,
@@ -2343,18 +2594,29 @@ static int ov64b40_disable_streams(struct v4l2_subdev *sd,
 
 	ret = cci_write(ov64b40->regmap, OV64B40_REG_MODE_SELECT,
 			OV64B40_MODE_STANDBY, NULL);
-	if (ret)
+	if (ret) {
 		dev_err(ov64b40->dev, "failed to stop streaming: %d\n", ret);
 
+		/* Reset the sensor before reporting a successful stream stop. */
+		ov64b40_release_lens(ov64b40);
+		ret = pm_runtime_put_sync_suspend(ov64b40->dev);
+		if (ret < 0)
+			dev_err(ov64b40->dev,
+				"failed to reset sensor after stop error: %d\n", ret);
+		return 0;
+	}
+
+	ov64b40_release_lens(ov64b40);
 	pm_runtime_put_autosuspend(ov64b40->dev);
 
-	return ret;
+	return 0;
 }
 
-static void ov64b40_fill_format(struct v4l2_mbus_framefmt *fmt)
+static void ov64b40_fill_format(struct v4l2_mbus_framefmt *fmt,
+				const struct ov64b40_mode *mode)
 {
-	fmt->width = OV64B40_WIDTH;
-	fmt->height = OV64B40_HEIGHT;
+	fmt->width = mode->width;
+	fmt->height = mode->height;
 	fmt->code = MEDIA_BUS_FMT_SBGGR10_1X10;
 	fmt->field = V4L2_FIELD_NONE;
 	fmt->colorspace = V4L2_COLORSPACE_RAW;
@@ -2379,22 +2641,79 @@ static int ov64b40_enum_frame_size(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_state *state,
 				  struct v4l2_subdev_frame_size_enum *fse)
 {
-	if (fse->index || fse->code != MEDIA_BUS_FMT_SBGGR10_1X10)
+	if (fse->index >= ARRAY_SIZE(ov64b40_modes) ||
+	    fse->code != MEDIA_BUS_FMT_SBGGR10_1X10)
 		return -EINVAL;
 
-	fse->min_width = OV64B40_WIDTH;
-	fse->max_width = OV64B40_WIDTH;
-	fse->min_height = OV64B40_HEIGHT;
-	fse->max_height = OV64B40_HEIGHT;
+	fse->min_width = ov64b40_modes[fse->index].width;
+	fse->max_width = fse->min_width;
+	fse->min_height = ov64b40_modes[fse->index].height;
+	fse->max_height = fse->min_height;
 
 	return 0;
+}
+
+static int ov64b40_update_mode_controls(struct ov64b40 *ov64b40)
+{
+	const struct ov64b40_mode *mode = ov64b40->mode;
+	u32 hblank = mode->line_length - mode->width;
+	u32 vblank = mode->frame_length - mode->height;
+	int ret;
+
+	ret = __v4l2_ctrl_modify_range(ov64b40->hblank, hblank, hblank, 1, hblank);
+	if (ret)
+		return ret;
+
+	ret = __v4l2_ctrl_modify_range(ov64b40->pixel_rate, mode->pixel_rate,
+				       mode->pixel_rate, 1, mode->pixel_rate);
+	if (ret)
+		return ret;
+
+	ret = __v4l2_ctrl_modify_range(ov64b40->vblank, vblank,
+				       OV64B40_FRAME_LENGTH_MAX - mode->height,
+				       1, vblank);
+	if (ret)
+		return ret;
+
+	/* A longer blanking interval can still be valid in the new mode. */
+	ret = __v4l2_ctrl_s_ctrl(ov64b40->vblank, vblank);
+	if (ret)
+		return ret;
+
+	/* If VBLANK was unchanged, its callback did not update this limit. */
+	return __v4l2_ctrl_modify_range(ov64b40->exposure, OV64B40_EXPOSURE_MIN,
+					mode->frame_length - OV64B40_EXPOSURE_MARGIN,
+					1, OV64B40_EXPOSURE_DEFAULT);
 }
 
 static int ov64b40_set_format(struct v4l2_subdev *sd,
 			     struct v4l2_subdev_state *state,
 			     struct v4l2_subdev_format *fmt)
 {
-	ov64b40_fill_format(&fmt->format);
+	struct ov64b40 *ov64b40 = to_ov64b40(sd);
+	const struct ov64b40_mode *mode;
+	int ret;
+
+	mode = v4l2_find_nearest_size(ov64b40_modes, ARRAY_SIZE(ov64b40_modes),
+				      width, height, fmt->format.width,
+				      fmt->format.height);
+	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE && mode != ov64b40->mode) {
+		const struct ov64b40_mode *previous = ov64b40->mode;
+
+		if (v4l2_subdev_is_streaming(sd))
+			return -EBUSY;
+
+		ov64b40->mode = mode;
+		ret = ov64b40_update_mode_controls(ov64b40);
+		if (ret) {
+			ov64b40->mode = previous;
+			ov64b40_update_mode_controls(ov64b40);
+			return ret;
+		}
+	}
+
+	ov64b40_fill_format(&fmt->format, mode);
+	*v4l2_subdev_state_get_crop(state, 0) = mode->crop;
 	*v4l2_subdev_state_get_format(state, 0) = fmt->format;
 
 	return 0;
@@ -2406,6 +2725,9 @@ static int ov64b40_get_selection(struct v4l2_subdev *sd,
 {
 	switch (sel->target) {
 	case V4L2_SEL_TGT_CROP:
+		sel->r = *v4l2_subdev_state_get_crop(state, 0);
+		return 0;
+
 	case V4L2_SEL_TGT_CROP_DEFAULT:
 	case V4L2_SEL_TGT_CROP_BOUNDS:
 	case V4L2_SEL_TGT_NATIVE_SIZE:
@@ -2422,7 +2744,10 @@ static int ov64b40_get_selection(struct v4l2_subdev *sd,
 static int ov64b40_init_state(struct v4l2_subdev *sd,
 			     struct v4l2_subdev_state *state)
 {
-	ov64b40_fill_format(v4l2_subdev_state_get_format(state, 0));
+	const struct ov64b40_mode *mode = &ov64b40_modes[0];
+
+	ov64b40_fill_format(v4l2_subdev_state_get_format(state, 0), mode);
+	*v4l2_subdev_state_get_crop(state, 0) = mode->crop;
 
 	return 0;
 }
@@ -2550,6 +2875,34 @@ out:
 	return ret;
 }
 
+static void ov64b40_put_lens(void *data)
+{
+	put_device(data);
+}
+
+static int ov64b40_link_lens(struct ov64b40 *ov64b40)
+{
+	struct device *dev = ov64b40->dev;
+	struct fwnode_handle *fwnode;
+	struct i2c_client *lens;
+
+	fwnode = fwnode_find_reference(dev_fwnode(dev), "lens-focus", 0);
+	if (IS_ERR(fwnode))
+		return PTR_ERR(fwnode) == -ENOENT ? 0 : PTR_ERR(fwnode);
+
+	lens = i2c_find_device_by_fwnode(fwnode);
+	fwnode_handle_put(fwnode);
+	if (!lens)
+		return -EPROBE_DEFER;
+
+	/* Keep the reference until remove. Runtime-PM must start the lens only
+	 * after the sensor has enabled its shared CCI I/O rail.
+	 * A device link would resume the lens first during sensor enumeration.
+	 */
+	ov64b40->lens = &lens->dev;
+	return devm_add_action_or_reset(dev, ov64b40_put_lens, ov64b40->lens);
+}
+
 static int ov64b40_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
@@ -2563,6 +2916,7 @@ static int ov64b40_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	ov64b40->dev = dev;
+	ov64b40->mode = &ov64b40_modes[0];
 	v4l2_i2c_subdev_init(&ov64b40->sd, client, &ov64b40_subdev_ops);
 
 	ret = ov64b40_parse_endpoint(ov64b40);
@@ -2597,6 +2951,10 @@ static int ov64b40_probe(struct i2c_client *client)
 				      ov64b40->supplies);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to get regulators\n");
+
+	ret = ov64b40_link_lens(ov64b40);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to link focus lens\n");
 
 	ret = ov64b40_power_on(dev);
 	if (ret)
@@ -2669,6 +3027,7 @@ static void ov64b40_remove(struct i2c_client *client)
 	media_entity_cleanup(&sd->entity);
 	v4l2_ctrl_handler_free(&ov64b40->ctrls);
 
+	ov64b40_release_lens(ov64b40);
 	pm_runtime_dont_use_autosuspend(ov64b40->dev);
 	pm_runtime_disable(ov64b40->dev);
 	if (!pm_runtime_status_suspended(ov64b40->dev))
