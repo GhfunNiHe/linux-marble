@@ -41,6 +41,9 @@
 #define CAMSS_CPHY_DIVISOR 7
 #define CAMSS_DPHY_DIVISOR 16
 
+/* Top-level CAMSS version register */
+#define CAMSS_HW_VERSION		0x0
+
 static const struct parent_dev_ops vfe_parent_dev_ops;
 
 static const struct camss_subdev_resources csiphy_res_8x16[] = {
