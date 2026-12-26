@@ -2687,6 +2687,7 @@ static int ov64b40_update_mode_controls(struct ov64b40 *ov64b40)
 }
 
 static int ov64b40_set_format(struct v4l2_subdev *sd,
+			     const struct v4l2_subdev_client_info *ci,
 			     struct v4l2_subdev_state *state,
 			     struct v4l2_subdev_format *fmt)
 {
@@ -2720,6 +2721,7 @@ static int ov64b40_set_format(struct v4l2_subdev *sd,
 }
 
 static int ov64b40_get_selection(struct v4l2_subdev *sd,
+				const struct v4l2_subdev_client_info *ci,
 				struct v4l2_subdev_state *state,
 				struct v4l2_subdev_selection *sel)
 {
