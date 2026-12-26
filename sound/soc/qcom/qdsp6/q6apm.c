@@ -967,6 +967,7 @@ static int apm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
 
 	if (!apm)
 		return 0;
+
 	result = data->payload;
 
 	switch (hdr->opcode) {
