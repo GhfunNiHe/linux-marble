@@ -2053,7 +2053,7 @@ static void ucsi_unregister_ports(struct ucsi *ucsi, struct ucsi_connector *conn
 	/* Close both queueing paths before draining work that uses the ports. */
 	scoped_guard(spinlock_irqsave, &ucsi->event_lock)
 		WRITE_ONCE(ucsi->connector, NULL);
-	cancel_work_sync(&ucsi->resume_work);
+	cancel_delayed_work_sync(&ucsi->resume_work);
 	for (i = 0; i < ucsi->cap.num_connectors; i++) {
 		struct ucsi_connector *con = &connector[i];
 
@@ -2216,7 +2216,7 @@ err:
 
 static void ucsi_resume_work(struct work_struct *work)
 {
-	struct ucsi *ucsi = container_of(work, struct ucsi, resume_work);
+	struct ucsi *ucsi = container_of(to_delayed_work(work), struct ucsi, resume_work);
 	struct ucsi_connector *con = READ_ONCE(ucsi->connector);
 	u64 command;
 	int ret;
@@ -2229,7 +2229,7 @@ static void ucsi_resume_work(struct work_struct *work)
 	ret = ucsi_send_command(ucsi, command, NULL, 0);
 	if (ret < 0) {
 		if (++ucsi->resume_retries < 5) {
-			queue_delayed_work(system_dfl_long_wq, &ucsi->resume_work,
+			queue_delayed_work(system_freezable_wq, &ucsi->resume_work,
 					   msecs_to_jiffies(500));
 			return;
 		}
@@ -2247,8 +2247,10 @@ static void ucsi_resume_work(struct work_struct *work)
 int ucsi_resume(struct ucsi *ucsi)
 {
 	guard(spinlock_irqsave)(&ucsi->event_lock);
-	if (ucsi->connector)
-		queue_work(system_freezable_wq, &ucsi->resume_work);
+	if (ucsi->connector) {
+		ucsi->resume_retries = 0;
+		queue_delayed_work(system_freezable_wq, &ucsi->resume_work, 0);
+	}
 	return 0;
 }
 EXPORT_SYMBOL_GPL(ucsi_resume);
@@ -2287,13 +2289,12 @@ static void ucsi_init_work(struct work_struct *work)
 		if (ucsi->work_count++ < limit) {
 			dev_dbg(ucsi->dev, "PPM init failed (%pe), retrying\n",
 				ERR_PTR(ret));
-			queue_delayed_work(system_dfl_long_wq, &ucsi->work,
+			queue_delayed_work(system_freezable_wq, &ucsi->work,
 					   UCSI_ROLE_SWITCH_INTERVAL);
 			return;
 		}
-
-		queue_delayed_work(system_freezable_wq, &ucsi->work,
-				   UCSI_ROLE_SWITCH_INTERVAL);
+		dev_err(ucsi->dev, "PPM init failed, stop trying\n");
+		return;
 	}
 
 	dev_err_probe(ucsi->dev, ret, "PPM init failed\n");
