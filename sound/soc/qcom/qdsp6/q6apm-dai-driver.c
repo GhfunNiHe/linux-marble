@@ -13,9 +13,6 @@
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
-#include <sound/soc.h>
-#include <sound/soc-dapm.h>
-#include <linux/mutex.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
@@ -120,7 +117,100 @@ struct q6apm_dai_data {
 	struct q6apm_voice *voice;
 	struct mutex dma_lock; /* Serialize fixed PCM buffer ownership and quarantine. */
 	struct list_head pcm_buffers;
+	bool use_scm_assign;
+	bool has_reserved_mem;
+	size_t reserved_buf_size;
+	struct mutex scm_lock; /* protects scm_regions and num_scm_regions */
+	struct q6apm_scm_region scm_regions[Q6APM_MAX_SCM_REGIONS];
+	int num_scm_regions;
 };
+
+static int q6apm_dai_scm_assign(struct q6apm_dai_data *pdata,
+				phys_addr_t addr, size_t size)
+{
+	struct qcom_scm_vmperm dst[] = {
+		{ .vmid = QCOM_SCM_VMID_HLOS, .perm = QCOM_SCM_PERM_RW },
+		{ .vmid = QCOM_SCM_VMID_MSS_MSA, .perm = QCOM_SCM_PERM_RW },
+		{ .vmid = QCOM_SCM_VMID_LPASS, .perm = QCOM_SCM_PERM_RW },
+	};
+	struct q6apm_scm_region *r;
+	u64 src = BIT(QCOM_SCM_VMID_HLOS);
+	int ret;
+
+	mutex_lock(&pdata->scm_lock);
+
+	if (pdata->num_scm_regions >= Q6APM_MAX_SCM_REGIONS) {
+		mutex_unlock(&pdata->scm_lock);
+		return -ENOSPC;
+	}
+
+	ret = qcom_scm_assign_mem(addr, size, &src, dst, ARRAY_SIZE(dst));
+	if (ret) {
+		mutex_unlock(&pdata->scm_lock);
+		return ret;
+	}
+
+	r = &pdata->scm_regions[pdata->num_scm_regions++];
+	r->addr = addr;
+	r->size = size;
+	r->src_perms = src;
+	r->assigned = true;
+
+	mutex_unlock(&pdata->scm_lock);
+
+	return 0;
+}
+
+static void q6apm_dai_scm_unassign(struct q6apm_dai_data *pdata,
+				   phys_addr_t addr)
+{
+	struct qcom_scm_vmperm hlos = {
+		.vmid = QCOM_SCM_VMID_HLOS,
+		.perm = QCOM_SCM_PERM_RW,
+	};
+	int i;
+
+	mutex_lock(&pdata->scm_lock);
+
+	for (i = 0; i < pdata->num_scm_regions; i++) {
+		if (pdata->scm_regions[i].addr != addr ||
+		    !pdata->scm_regions[i].assigned)
+			continue;
+
+		if (qcom_scm_assign_mem(addr, pdata->scm_regions[i].size,
+					&pdata->scm_regions[i].src_perms,
+					&hlos, 1)) {
+			dev_err(pdata->dev, "SCM unassign %pa failed\n", &addr);
+			mutex_unlock(&pdata->scm_lock);
+			return;
+		}
+
+		pdata->scm_regions[i].assigned = false;
+		pdata->num_scm_regions--;
+		pdata->scm_regions[i] = pdata->scm_regions[pdata->num_scm_regions];
+		mutex_unlock(&pdata->scm_lock);
+		return;
+	}
+
+	mutex_unlock(&pdata->scm_lock);
+}
+
+static void q6apm_dai_scm_cleanup(void *data)
+{
+	struct q6apm_dai_data *pdata = data;
+	int i;
+
+	for (i = pdata->num_scm_regions - 1; i >= 0; i--) {
+		if (pdata->scm_regions[i].assigned)
+			q6apm_dai_scm_unassign(pdata,
+					       pdata->scm_regions[i].addr);
+	}
+}
+
+static void q6apm_dai_reserved_mem_release(void *data)
+{
+	of_reserved_mem_device_release(data);
+}
 
 static void q6apm_dai_retain_dma(struct device *dev,
 				 struct q6apm_dai_dma_buffer *buffer, struct snd_dma_buffer *dma)
@@ -665,12 +755,16 @@ static int q6apm_dai_memory_map(struct snd_soc_component *component,
 		return -ENOMEM;
 	buffer->substream = substream;
 	guard(mutex)(&pdata->dma_lock);
+
+	buf_max = pdata->has_reserved_mem ? pdata->reserved_buf_size :
+					    BUFFER_BYTES_MAX;
+
 	if (pdata->sid < 0)
 		phys = substream->dma_buffer.addr;
 	else
 		phys = substream->dma_buffer.addr | (pdata->sid << 32);
 
-	ret = q6apm_map_memory_fixed_region(dev, graph_id, phys, BUFFER_BYTES_MAX);
+	ret = q6apm_map_memory_fixed_region(dev, graph_id, phys, buf_max);
 	if (ret < 0) {
 		dev_err(dev, "Audio Start: Buffer Allocation failed rc = %d\n",	ret);
 		goto out;
@@ -713,6 +807,13 @@ static int q6apm_dai_pcm_new(struct snd_soc_component *component, struct snd_soc
 	if (q6apm_voice_backend_link(rtd))
 		return 0;
 
+	pdata = snd_soc_component_get_drvdata(component);
+	if (!pdata)
+		return -EINVAL;
+
+	if (pdata->has_reserved_mem)
+		size = pdata->reserved_buf_size + PAGE_SIZE;
+
 	graph_id = cpu_dai->driver->id;
 
 	if (pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream)
@@ -745,7 +846,8 @@ static int q6apm_dai_pcm_new(struct snd_soc_component *component, struct snd_soc
 
 		ret = q6apm_dai_memory_map(component, substream, graph_id, is_push_pull);
 		if (ret) {
-			if (pdata->use_scm_assign && !pdata->has_reserved_mem)
+			if (pdata->use_scm_assign && !pdata->has_reserved_mem &&
+			    substream->dma_buffer.area)
 				q6apm_dai_scm_unassign(pdata,
 						       substream->dma_buffer.addr);
 			return ret;
@@ -795,33 +897,26 @@ static void q6apm_dai_memory_unmap(struct snd_soc_component *component,
 		WRITE_ONCE(apm->topology_uncertain, true);
 		q6apm_dai_retain_dma(component->dev, found, &substream->dma_buffer);
 	} else {
+		if (pdata->use_scm_assign && !pdata->has_reserved_mem)
+			q6apm_dai_scm_unassign(pdata, substream->dma_buffer.addr);
 		kfree(found);
 	}
 }
 
 static void q6apm_dai_pcm_free(struct snd_soc_component *component, struct snd_pcm *pcm)
 {
-	struct q6apm_dai_data *pdata;
 	struct snd_pcm_substream *substream;
 
 	if (q6apm_voice_backend_link(pcm->private_data))
 		return;
 
 	substream = pcm->streams[SNDRV_PCM_STREAM_CAPTURE].substream;
-	if (substream) {
+	if (substream)
 		q6apm_dai_memory_unmap(component, substream);
-		if (pdata && pdata->use_scm_assign && !pdata->has_reserved_mem)
-			q6apm_dai_scm_unassign(pdata,
-					       substream->dma_buffer.addr);
-	}
 
 	substream = pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream;
-	if (substream) {
+	if (substream)
 		q6apm_dai_memory_unmap(component, substream);
-		if (pdata && pdata->use_scm_assign && !pdata->has_reserved_mem)
-			q6apm_dai_scm_unassign(pdata,
-					       substream->dma_buffer.addr);
-	}
 }
 
 static int q6apm_dai_compr_open(struct snd_soc_component *component,
@@ -867,13 +962,8 @@ static int q6apm_dai_compr_open(struct snd_soc_component *component,
 	runtime->dma_bytes = BUFFER_BYTES_MAX;
 	size = COMPR_PLAYBACK_MAX_FRAGMENT_SIZE * COMPR_PLAYBACK_MAX_NUM_FRAGMENTS;
 	ret = snd_dma_alloc_pages(SNDRV_DMA_TYPE_DEV, dev, size, &prtd->dma_buffer);
-	if (ret) {
-		q6apm_graph_close(prtd->graph);
-		runtime->private_data = NULL;
-		kfree(prtd->dma_reserve);
-		kfree(prtd);
-		return ret;
-	}
+	if (ret)
+		goto err_close;
 
 	if (pdata->use_scm_assign && !pdata->has_reserved_mem) {
 		ret = q6apm_dai_scm_assign(pdata, prtd->dma_buffer.addr,
@@ -882,7 +972,7 @@ static int q6apm_dai_compr_open(struct snd_soc_component *component,
 			dev_err(dev, "SCM assign compr buffer failed: %d\n",
 				ret);
 			snd_dma_free_pages(&prtd->dma_buffer);
-			return ret;
+			goto err_close;
 		}
 	}
 
@@ -895,6 +985,13 @@ static int q6apm_dai_compr_open(struct snd_soc_component *component,
 
 	q6apm_enable_compress_module(dev, prtd->graph, true);
 	return 0;
+
+err_close:
+	q6apm_graph_close(prtd->graph);
+	runtime->private_data = NULL;
+	kfree(prtd->dma_reserve);
+	kfree(prtd);
+	return ret;
 }
 
 static int q6apm_dai_compr_free(struct snd_soc_component *component,
@@ -902,6 +999,7 @@ static int q6apm_dai_compr_free(struct snd_soc_component *component,
 {
 	struct snd_compr_runtime *runtime = stream->runtime;
 	struct q6apm_dai_rtd *prtd = runtime->private_data;
+	struct q6apm_dai_data *pdata = snd_soc_component_get_drvdata(component);
 	struct q6apm *apm = dev_get_drvdata(component->dev->parent);
 	int ret, close_ret;
 
@@ -923,6 +1021,8 @@ static int q6apm_dai_compr_free(struct snd_soc_component *component,
 		snd_compr_set_runtime_buffer(stream, NULL);
 		q6apm_dai_retain_dma(component->dev, prtd->dma_reserve, &prtd->dma_buffer);
 	} else {
+		if (pdata->use_scm_assign && !pdata->has_reserved_mem)
+			q6apm_dai_scm_unassign(pdata, prtd->dma_buffer.addr);
 		snd_dma_free_pages(&prtd->dma_buffer);
 		kfree(prtd->dma_reserve);
 	}
@@ -1280,6 +1380,9 @@ static int q6apm_dai_probe(struct platform_device *pdev)
 
 	mutex_init(&pdata->dma_lock);
 	INIT_LIST_HEAD(&pdata->pcm_buffers);
+	pdata->dev = dev;
+	mutex_init(&pdata->scm_lock);
+
 	rc = of_parse_phandle_with_fixed_args(node, "iommus", 1, 0, &args);
 	if (rc < 0)
 		pdata->sid = -1;
