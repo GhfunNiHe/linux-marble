@@ -211,8 +211,8 @@ static int adreno_bind(struct device *dev, struct device *master, void *data)
 {
 	static struct adreno_platform_config config = {};
 	const struct adreno_info *info;
-	struct msm_drm_private *priv = dev_get_drvdata(master);
-	struct drm_device *drm = priv->dev;
+	struct drm_device *drm = data;
+	struct msm_drm_private *priv = drm->dev_private;
 	struct msm_gpu *gpu;
 	int ret;
 
@@ -254,13 +254,15 @@ static int adreno_system_suspend(struct device *dev);
 static void adreno_unbind(struct device *dev, struct device *master,
 		void *data)
 {
-	struct msm_drm_private *priv = dev_get_drvdata(master);
+	struct drm_device *drm = data;
+	struct msm_drm_private *priv = drm->dev_private;
 	struct msm_gpu *gpu = dev_to_gpu(dev);
 
 	if (pm_runtime_enabled(dev))
 		WARN_ON_ONCE(adreno_system_suspend(dev));
 	gpu->funcs->destroy(gpu);
 
+	priv->gpu = NULL;
 	priv->gpu_pdev = NULL;
 }
 
@@ -269,18 +271,25 @@ static const struct component_ops a3xx_ops = {
 	.unbind = adreno_unbind,
 };
 
+static bool adreno_use_separate_drm_dev(struct device_node *node)
+{
+	return of_device_is_compatible(node, "amd,imageon") ||
+		(msm_separate_gpu_kms_components() && adreno_has_gpu(node));
+}
+
 static int adreno_probe(struct platform_device *pdev)
 {
+	bool separate = adreno_use_separate_drm_dev(pdev->dev.of_node);
 	int ret;
 
-	if (msm_gpu_use_separate_drm_dev(pdev)) {
+	if (separate) {
 		ret = msm_gpu_probe(pdev);
 		if (ret)
 			return ret;
 	}
 
 	ret = component_add(&pdev->dev, &a3xx_ops);
-	if (ret && msm_gpu_use_separate_drm_dev(pdev))
+	if (ret && separate)
 		msm_gpu_remove(pdev);
 
 	return ret;
@@ -289,7 +298,7 @@ static int adreno_probe(struct platform_device *pdev)
 static void adreno_remove(struct platform_device *pdev)
 {
 	component_del(&pdev->dev, &a3xx_ops);
-	if (msm_gpu_use_separate_drm_dev(pdev))
+	if (adreno_use_separate_drm_dev(pdev->dev.of_node))
 		msm_gpu_remove(pdev);
 }
 

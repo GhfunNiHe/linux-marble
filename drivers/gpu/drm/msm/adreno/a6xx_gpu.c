@@ -11,7 +11,6 @@
 
 #include <linux/bitfield.h>
 #include <linux/devfreq.h>
-#include <linux/of_platform.h>
 #include <linux/pm_domain.h>
 #include <linux/soc/qcom/llcc-qcom.h>
 
@@ -2712,7 +2711,11 @@ static struct msm_gpu *a6xx_gpu_init(struct drm_device *dev)
 
 	struct device_node *node __free(device_node) =
 		of_parse_phandle(pdev->dev.of_node, "qcom,gmu", 0);
-	WARN_ON(!node);
+
+	if (!of_device_is_available(node)) {
+		kfree(a6xx_gpu);
+		return ERR_PTR(-ENODEV);
+	}
 
 	adreno_gpu->gmu_is_wrapper = of_device_is_compatible(node, "qcom,adreno-gmu-wrapper");
 
@@ -2781,12 +2784,6 @@ static struct msm_gpu *a6xx_gpu_init(struct drm_device *dev)
 
 	/* Set up the preemption specific bits and pieces for each ringbuffer */
 	a6xx_preempt_init(gpu);
-
-	struct platform_device *gmu_pdev = of_find_device_by_node(node);
-	if (gmu_pdev) {
-		platform_set_drvdata(gmu_pdev, a6xx_gpu);
-		put_device(&gmu_pdev->dev);
-	}
 
 	return gpu;
 }
