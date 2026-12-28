@@ -102,18 +102,11 @@ void __msm_gem_submit_destroy(struct kref *kref)
 
 	dma_fence_put(submit->user_fence);
 
-	/*
-	 * If the submit is freed before msm_job_run(), then hw_fence is
-	 * just some pre-allocated memory, not a reference counted fence.
-	 * Once the job runs and the hw_fence is initialized, it will
-	 * have a refcount of at least one, since the submit holds a ref
-	 * to the hw_fence.
-	 */
-	if (kref_read(&submit->hw_fence->refcount) == 0) {
-		kfree(submit->hw_fence);
-	} else {
+	/* Jobs that never reached the ring only preallocated the fence. */
+	if (dma_fence_was_initialized(submit->hw_fence))
 		dma_fence_put(submit->hw_fence);
-	}
+	else
+		kfree(submit->hw_fence);
 
 	put_pid(submit->pid);
 	msm_submitqueue_put(submit->queue);
@@ -537,6 +530,9 @@ void msm_submit_retire(struct msm_gem_submit *submit)
 		struct drm_gpuvm_bo *vm_bo = submit->bos[i].vm_bo;
 
 		msm_gem_lock(obj);
+		/* A job cancelled before msm_job_run() is still pinned. */
+		if (submit->bos_pinned)
+			msm_gem_unpin_locked(obj);
 		drm_gpuvm_bo_put(vm_bo);
 		msm_gem_unlock(obj);
 		drm_gem_object_put(obj);

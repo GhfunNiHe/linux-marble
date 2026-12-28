@@ -442,7 +442,10 @@ struct msm_gem_submit {
 	struct drm_device *dev;
 	struct msm_gpu *gpu;
 	struct drm_gpuvm *vm;
-	struct list_head node;   /* node in ring submit list */
+	union {
+		struct list_head node;   /* node in ring submit list */
+		struct work_struct retire_work; /* never submitted to hardware */
+	};
 	struct drm_exec exec;
 	uint32_t seqno;		/* Sequence number of the submit on the ring */
 

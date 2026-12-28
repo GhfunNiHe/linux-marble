@@ -14,13 +14,10 @@ module_param(num_hw_submissions, uint, 0600);
 static struct dma_fence *msm_job_run(struct drm_sched_job *job)
 {
 	struct msm_gem_submit *submit = to_msm_submit(job);
-	struct msm_fence_context *fctx = submit->ring->fctx;
 	struct msm_gpu *gpu = submit->gpu;
 	struct drm_device *dev = gpu->dev;
 	unsigned nr_cmds = submit->nr_cmds;
-	int i;
-
-	msm_fence_init(submit->hw_fence, fctx);
+	int i, ret;
 
 	mutex_lock(&dev->gem_lru_mutex);
 
@@ -40,13 +37,24 @@ static struct dma_fence *msm_job_run(struct drm_sched_job *job)
 	if (submit->queue->ctx->closed)
 		submit->nr_cmds = 0;
 
-	msm_gpu_submit(gpu, submit);
+	ret = msm_gpu_submit(gpu, submit);
 
 	submit->nr_cmds = nr_cmds;
 
 	mutex_unlock(&gpu->lock);
 
+	if (ret)
+		return ERR_PTR(ret);
+
 	return dma_fence_get(submit->hw_fence);
+}
+
+static void msm_job_retire_work(struct work_struct *work)
+{
+	struct msm_gem_submit *submit = container_of(work, struct msm_gem_submit, retire_work);
+
+	msm_submit_retire(submit);
+	msm_gem_submit_put(submit);
 }
 
 static void msm_job_free(struct drm_sched_job *job)
@@ -54,6 +62,16 @@ static void msm_job_free(struct drm_sched_job *job)
 	struct msm_gem_submit *submit = to_msm_submit(job);
 
 	drm_sched_job_cleanup(job);
+
+	/* Jobs that never reached the ring have no hardware retirement.
+	 * Keep reservation locks off the scheduler's ordered workqueue.
+	 */
+	if (!dma_fence_was_initialized(submit->hw_fence) && submit->nr_bos) {
+		INIT_WORK(&submit->retire_work, msm_job_retire_work);
+		schedule_work(&submit->retire_work);
+		return;
+	}
+
 	msm_gem_submit_put(submit);
 }
 
