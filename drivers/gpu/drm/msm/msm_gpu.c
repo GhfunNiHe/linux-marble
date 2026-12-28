@@ -467,13 +467,15 @@ static void recover_worker(struct kthread_work *work)
 	struct drm_device *dev = gpu->dev;
 	struct msm_drm_private *priv = dev->dev_private;
 	struct msm_gem_submit *submit;
-	struct msm_ringbuffer *cur_ring = gpu->funcs->active_ring(gpu);
+	struct msm_ringbuffer *cur_ring;
 	char *comm = NULL, *cmd = NULL;
 	unsigned int noreclaim_flag;
 	struct task_struct *task;
 	int i;
 
 	mutex_lock(&gpu->lock);
+
+	cur_ring = gpu->funcs->active_ring(gpu);
 
 	DRM_DEV_ERROR(dev->dev, "%s: hangcheck recover!\n", gpu->name);
 
@@ -534,29 +536,23 @@ static void recover_worker(struct kthread_work *work)
 	kfree(cmd);
 	kfree(comm);
 
+	priv->disable_err_irq = false;
+	gpu->funcs->recover(gpu);
+
 	/*
-	 * Update all the rings with the latest and greatest fence.. this
-	 * needs to happen after msm_rd_dump_submit() to ensure that the
-	 * bo's referenced by the offending submit are still around.
+	 * Fence polling can release buffers before retire_submits() runs.
+	 * Wait for recovery before advancing the faulting submit's fence.
 	 */
 	for (i = 0; i < gpu->nr_rings; i++) {
 		struct msm_ringbuffer *ring = gpu->rb[i];
+		u32 fence = ring->memptrs->fence;
 
-		uint32_t fence = ring->memptrs->fence;
-
-		/*
-		 * For the current (faulting?) ring/submit advance the fence by
-		 * one more to clear the faulting submit
-		 */
-		if (ring == cur_ring)
+		/* The GPU may have completed this submit during the dump. */
+		if (ring == cur_ring && fence + 1 == submit->seqno)
 			ring->memptrs->fence = ++fence;
 
 		msm_update_fence(ring->fctx, fence);
 	}
-
-	priv->disable_err_irq = false;
-
-	gpu->funcs->recover(gpu);
 
 	/* retire completed submits, plus the one that hung: */
 	retire_submits(gpu);
