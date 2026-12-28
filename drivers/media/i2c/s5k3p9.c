@@ -12,6 +12,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/pm_qos.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 #include <linux/units.h>
@@ -55,6 +56,13 @@
  * does after 1 s without traffic.
  */
 #define S5K3P9_MIN_OFF_MS		1200
+
+/*
+ * Each write waits for a CCI interrupt, which may wake any CPU. Limit
+ * CPU wakeup latency to roughly the time for one 16-bit register write
+ * at 400 kHz (45 clocks including ACKs).
+ */
+#define S5K3P9_INIT_LATENCY_US		100
 
 /* Pixel array addressed by the mode's crop (0x0344-0x034b). */
 #define S5K3P9_NATIVE_WIDTH		4640
@@ -848,6 +856,7 @@ static int s5k3p9_enable_streams(struct v4l2_subdev *sd,
 				 u64 streams_mask)
 {
 	struct s5k3p9 *s5k3p9 = to_s5k3p9(sd);
+	struct pm_qos_request qos = {};
 	int ret;
 
 	ret = pm_runtime_resume_and_get(s5k3p9->dev);
@@ -864,6 +873,7 @@ static int s5k3p9_enable_streams(struct v4l2_subdev *sd,
 		goto err_init;
 	usleep_range(3000, 3500);
 
+	cpu_latency_qos_add_request(&qos, S5K3P9_INIT_LATENCY_US);
 	ret = cci_multi_reg_write(s5k3p9->regmap, s5k3p9_init_regs,
 				  ARRAY_SIZE(s5k3p9_init_regs), NULL);
 	if (!ret)
@@ -874,6 +884,7 @@ static int s5k3p9_enable_streams(struct v4l2_subdev *sd,
 					  ARRAY_SIZE(s5k3p9_common_regs), NULL);
 	if (!ret)
 		ret = s5k3p9_write_mode(s5k3p9);
+	cpu_latency_qos_remove_request(&qos);
 	if (ret)
 		goto err_init;
 

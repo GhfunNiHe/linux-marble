@@ -12,6 +12,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/pm_qos.h>
 #include <linux/pm_runtime.h>
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
@@ -60,6 +61,13 @@
  * does after 1 s without traffic.
  */
 #define OV64B40_MIN_OFF_MS		1200
+
+/*
+ * Each write waits for a CCI interrupt, which may wake any CPU. Limit
+ * CPU wakeup latency to roughly the time for one 8-bit register write
+ * at 400 kHz (36 clocks including ACKs).
+ */
+#define OV64B40_INIT_LATENCY_US		100
 
 /* Native array before cropping (0x3800-0x3807) and binning. */
 #define OV64B40_NATIVE_WIDTH		9280
@@ -2713,6 +2721,7 @@ static int ov64b40_enable_streams(struct v4l2_subdev *sd,
 				  u64 streams_mask)
 {
 	struct ov64b40 *ov64b40 = to_ov64b40(sd);
+	struct pm_qos_request qos = {};
 	int ret;
 
 	ret = pm_runtime_resume_and_get(ov64b40->dev);
@@ -2729,6 +2738,7 @@ static int ov64b40_enable_streams(struct v4l2_subdev *sd,
 		goto err_init;
 	usleep_range(5000, 5500);
 
+	cpu_latency_qos_add_request(&qos, OV64B40_INIT_LATENCY_US);
 	ret = cci_multi_reg_write(ov64b40->regmap, ov64b40_init_regs,
 				  ARRAY_SIZE(ov64b40_init_regs), NULL);
 	if (!ret)
@@ -2737,6 +2747,7 @@ static int ov64b40_enable_streams(struct v4l2_subdev *sd,
 	if (!ret)
 		ret = cci_write(ov64b40->regmap, OV64B40_REG_DIGITAL_GAIN,
 				OV64B40_DGTL_GAIN_DEFAULT, NULL);
+	cpu_latency_qos_remove_request(&qos);
 	if (ret)
 		goto err_init;
 
