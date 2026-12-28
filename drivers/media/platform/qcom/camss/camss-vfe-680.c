@@ -160,7 +160,7 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 rdi, struct vfe_line *line)
 	u32 cfg;
 	u8 wm;
 
-	cfg = VFE_BUS_IMAGE_CFG0_DATA(pix->height, stride);
+	cfg = VFE_BUS_IMAGE_CFG0_DATA(pix->height, line->video_out.line_bytes);
 	wm = RDI_WM(rdi);
 
 	writel(cfg, vfe->base + VFE_BUS_IMAGE_CFG0(vfe, wm));
@@ -201,6 +201,7 @@ static void vfe_wm_stop(struct vfe_device *vfe, u8 rdi)
 }
 
 static const struct camss_video_ops vfe_video_ops_680 = {
+	.max_rdi_stride = ALIGN_DOWN(U16_MAX, 16),
 	.queue_buffer = vfe_queue_buffer_v2,
 	.flush_buffers = vfe_flush_buffers,
 };

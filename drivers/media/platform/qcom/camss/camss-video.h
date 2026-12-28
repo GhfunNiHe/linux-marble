@@ -28,6 +28,8 @@ struct camss_buffer {
 struct camss_video;
 
 struct camss_video_ops {
+	/* Maximum programmable RDI stride, or zero for a packed frame. */
+	u32 max_rdi_stride;
 	int (*queue_buffer)(struct camss_video *vid, struct camss_buffer *buf);
 	int (*flush_buffers)(struct camss_video *vid,
 			     enum vb2_buffer_state state);
@@ -45,6 +47,7 @@ struct camss_video {
 	struct mutex lock;
 	struct mutex q_lock;
 	unsigned int bpl_alignment;
+	u32 line_bytes;
 	unsigned int line_based;
 	const struct camss_format_info *formats;
 	unsigned int nformats;

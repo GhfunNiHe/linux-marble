@@ -231,6 +231,9 @@ static int video_check_format(struct camss_video *video)
 	    pix->field != format.fmt.pix_mp.field)
 		return -EPIPE;
 
+	/* The incoming line excludes any padding requested by the client. */
+	video->line_bytes = sd_pix->plane_fmt[0].bytesperline;
+
 	return 0;
 }
 
@@ -493,6 +496,10 @@ static int __video_try_fmt(struct camss_video *video, struct v4l2_format *f)
 
 	pix_mp = &f->fmt.pix_mp;
 
+	if (video->ops->max_rdi_stride && pix_mp->num_planes)
+		bytesperline[0] = min(pix_mp->plane_fmt[0].bytesperline,
+				      video->ops->max_rdi_stride);
+
 	if (video->line_based)
 		for (i = 0; i < pix_mp->num_planes && i < 3; i++) {
 			p = &pix_mp->plane_fmt[i];
@@ -526,6 +533,8 @@ static int __video_try_fmt(struct camss_video *video, struct v4l2_format *f)
 	for (i = 0; i < pix_mp->num_planes; i++) {
 		bpl = pix_mp->width / fi->hsub[i].numerator *
 			fi->hsub[i].denominator * fi->bpp[i] / 8;
+		if (video->ops->max_rdi_stride)
+			bpl = max(bpl, bytesperline[i]);
 		bpl = roundup(bpl, alignment);
 		pix_mp->plane_fmt[i].bytesperline = bpl;
 		pix_mp->plane_fmt[i].sizeimage = pix_mp->height /
