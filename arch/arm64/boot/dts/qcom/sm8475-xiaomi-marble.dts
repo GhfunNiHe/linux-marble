@@ -1609,7 +1609,7 @@
 		port {
 			cam_front_ep: endpoint {
 				data-lanes = <1 2 3 4>;
-				link-frequencies = /bits/ 64 <272000000>;
+				link-frequencies = /bits/ 64 <272000000 601600000 716800000>;
 				remote-endpoint = <&csiphy3_ep>;
 			};
 		};
