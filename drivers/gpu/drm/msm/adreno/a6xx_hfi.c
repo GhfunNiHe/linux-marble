@@ -110,6 +110,7 @@ static int a6xx_hfi_queue_write(struct a6xx_gmu *gmu,
 
 static int a6xx_hfi_wait_for_msg_interrupt(struct a6xx_gmu *gmu, u32 id, u32 seqnum)
 {
+	bool retried = false;
 	int ret;
 	u32 val;
 	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
@@ -119,17 +120,9 @@ static int a6xx_hfi_wait_for_msg_interrupt(struct a6xx_gmu *gmu, u32 id, u32 seq
 		ret = gmu_poll_timeout(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO, val,
 			val & A6XX_GMU_GMU2HOST_INTR_INFO_MSGQ, 100, 1000000);
 
-		if (!ret)
+		if (!ret || retried || !a6xx_wait_for_coredump(a6xx_gpu))
 			break;
-
-		if (completion_done(&a6xx_gpu->base.fault_coredump_done))
-			break;
-
-		/* We may timeout because the GMU is temporarily wedged from
-		 * pending faults from the GPU and we are taking a devcoredump.
-		 * Wait until the MMU is resumed and try again.
-		 */
-		wait_for_completion(&a6xx_gpu->base.fault_coredump_done);
+		retried = true;
 	} while (true);
 
 	if (ret) {

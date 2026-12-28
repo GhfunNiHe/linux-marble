@@ -285,6 +285,19 @@ static inline void a6xx_cx_misc_write(struct a6xx_gpu *a6xx_gpu, u32 reg, u32 va
 #define shadowptr(_a6xx_gpu, _ring) ((_a6xx_gpu)->shadow_iova + \
 		((_ring)->id * sizeof(uint32_t)))
 
+/*
+ * A stalled SMMU can delay GMU responses during a fault dump. The fault
+ * handler takes gpu->lock after marking the dump pending, so a caller
+ * holding that lock must be able to time out and let the handler run.
+ */
+static inline bool a6xx_wait_for_coredump(struct a6xx_gpu *a6xx_gpu)
+{
+	struct completion *done = &a6xx_gpu->base.fault_coredump_done;
+
+	return !completion_done(done) &&
+		wait_for_completion_timeout(done, msecs_to_jiffies(2000));
+}
+
 int a6xx_gmu_resume(struct a6xx_gpu *gpu);
 int a6xx_gmu_stop(struct a6xx_gpu *gpu);
 

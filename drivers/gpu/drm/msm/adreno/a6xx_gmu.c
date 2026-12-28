@@ -418,6 +418,7 @@ int a6xx_gmu_set_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state)
 {
 	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
 	struct adreno_gpu *adreno_gpu = &a6xx_gpu->base;
+	bool retried = false;
 	int ret;
 	u32 val;
 	int request, ack;
@@ -453,17 +454,9 @@ int a6xx_gmu_set_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state)
 		ret = gmu_poll_timeout(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO, val,
 			val & (1 << ack), 100, 10000);
 
-		if (!ret)
+		if (!ret || retried || !a6xx_wait_for_coredump(a6xx_gpu))
 			break;
-
-		if (completion_done(&a6xx_gpu->base.fault_coredump_done))
-			break;
-
-		/* We may timeout because the GMU is temporarily wedged from
-		 * pending faults from the GPU and we are taking a devcoredump.
-		 * Wait until the MMU is resumed and try again.
-		 */
-		wait_for_completion(&a6xx_gpu->base.fault_coredump_done);
+		retried = true;
 	} while (true);
 
 	if (ret)
