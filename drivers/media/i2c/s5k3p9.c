@@ -4,9 +4,9 @@
  *
  * RAW10 over four D-PHY lanes at a 19.2 MHz MCLK. The firmware patch
  * and register sequences are from the Xiaomi Redmi Note 12 Turbo front
- * module (Sunny S5K3P9SP04). The 16:9 binned mode runs at 60 fps and
- * the other modes run at 30 fps. The wide remosaic mode uses the same
- * vertical crop as the 16:9 binned mode with full-resolution timing.
+ * module (Sunny S5K3P9SP04). The cropped remosaic modes retain the
+ * full-resolution clocks and line length. Smaller vertical windows
+ * allow faster readout without binning.
  */
 #include <linux/clk.h>
 #include <linux/delay.h>
@@ -601,6 +601,22 @@ static const struct s5k3p9_mode s5k3p9_modes[] = {
 		.line_length = 5088,
 		.frame_length = 3663,
 		.crop = { 16, 456, 4624, 2592 },
+		.link_freq_idx = 2,
+	}, {
+		/* 45 fps, with eight extra sensor columns on either side. */
+		.width = 4096,
+		.height = 2304,
+		.line_length = 5088,
+		.frame_length = 2443,
+		.crop = { 272, 600, 4112, 2304 },
+		.link_freq_idx = 2,
+	}, {
+		/* Keep 120 blank lines at the 60 fps frame length. */
+		.width = 3072,
+		.height = 1712,
+		.line_length = 5088,
+		.frame_length = 1832,
+		.crop = { 784, 896, 3088, 1712 },
 		.link_freq_idx = 2,
 	},
 };
