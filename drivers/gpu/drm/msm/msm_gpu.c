@@ -508,6 +508,8 @@ static void get_comm_cmdline(struct msm_gem_submit *submit, char **comm, char **
 	put_task_struct(task);
 }
 
+static void hangcheck_timer_reset(struct msm_gpu *gpu);
+
 static void recover_worker(struct kthread_work *work)
 {
 	struct msm_gpu *gpu = container_of(work, struct msm_gpu, recover_work);
@@ -531,12 +533,19 @@ static void recover_worker(struct kthread_work *work)
 
 	submit = find_submit(cur_ring, cur_ring->memptrs->fence + 1);
 
-	/*
-	 * If the submit retired while we were waiting for the worker to run,
-	 * or waiting to acquire the gpu lock, then nothing more to do.
-	 */
-	if (!submit)
-		goto out_unlock;
+	if (!submit) {
+		/*
+		 * A failed switch can leave an empty current ring and queued
+		 * work on another ring. Reset and replay without blaming a
+		 * job that never got to run. Ignore stale hangcheck work.
+		 */
+		if (!gpu->funcs->preempt_faulted || !gpu->funcs->preempt_faulted(gpu) ||
+		    !msm_gpu_active(gpu))
+			goto out_unlock;
+
+		ret = pm_runtime_get_sync(&gpu->pdev->dev);
+		goto recover;
+	}
 
 	/* Increment the fault counts */
 	submit->queue->faults++;
@@ -587,11 +596,13 @@ static void recover_worker(struct kthread_work *work)
 	kfree(cmd);
 	kfree(comm);
 
+recover:
 	if (ret < 0) {
 		msm_gpu_recovery_failed(gpu, ret, false);
 		goto out_pm;
 	}
 
+	timer_delete_sync(&gpu->hangcheck_timer);
 	priv->disable_err_irq = false;
 	gpu->funcs->recover(gpu);
 	if (gpu->wedged)
@@ -606,7 +617,7 @@ static void recover_worker(struct kthread_work *work)
 		u32 fence = ring->memptrs->fence;
 
 		/* The GPU may have completed this submit during the dump. */
-		if (ring == cur_ring && fence + 1 == submit->seqno)
+		if (submit && ring == cur_ring && fence + 1 == submit->seqno)
 			ring->memptrs->fence = ++fence;
 
 		msm_update_fence(ring->fctx, fence);
@@ -635,6 +646,9 @@ static void recover_worker(struct kthread_work *work)
 		}
 		spin_unlock_irqrestore(&ring->submit_lock, flags);
 	}
+
+	if (msm_gpu_active(gpu))
+		hangcheck_timer_reset(gpu);
 
 out_pm:
 	pm_runtime_put(&gpu->pdev->dev);

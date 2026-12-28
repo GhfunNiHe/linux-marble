@@ -2343,6 +2343,13 @@ static u64 a6xx_get_timestamp(struct msm_gpu *gpu)
 	return gpu_read64(gpu, REG_A6XX_CP_ALWAYS_ON_COUNTER);
 }
 
+static bool a6xx_preempt_faulted(struct msm_gpu *gpu)
+{
+	struct a6xx_gpu *a6xx_gpu = to_a6xx_gpu(to_adreno_gpu(gpu));
+
+	return atomic_read(&a6xx_gpu->preempt_state) == PREEMPT_FAULTED;
+}
+
 static struct msm_ringbuffer *a6xx_active_ring(struct msm_gpu *gpu)
 {
 	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
@@ -2843,6 +2850,7 @@ const struct adreno_gpu_funcs a6xx_gpu_funcs = {
 		.recover = a6xx_recover,
 		.submit = a6xx_submit,
 		.active_ring = a6xx_active_ring,
+		.preempt_faulted = a6xx_preempt_faulted,
 		.irq = a6xx_irq,
 		.destroy = a6xx_destroy,
 #if defined(CONFIG_DRM_MSM_GPU_STATE)
@@ -2880,6 +2888,7 @@ const struct adreno_gpu_funcs a6xx_gmuwrapper_funcs = {
 		.recover = a6xx_recover,
 		.submit = a6xx_submit,
 		.active_ring = a6xx_active_ring,
+		.preempt_faulted = a6xx_preempt_faulted,
 		.irq = a6xx_irq,
 		.destroy = a6xx_destroy,
 #if defined(CONFIG_DRM_MSM_GPU_STATE)
@@ -2914,6 +2923,7 @@ const struct adreno_gpu_funcs a7xx_gpu_funcs = {
 		.recover = a6xx_recover,
 		.submit = a7xx_submit,
 		.active_ring = a6xx_active_ring,
+		.preempt_faulted = a6xx_preempt_faulted,
 		.irq = a6xx_irq,
 		.destroy = a6xx_destroy,
 #if defined(CONFIG_DRM_MSM_GPU_STATE)
@@ -2952,6 +2962,7 @@ const struct adreno_gpu_funcs a8xx_gpu_funcs = {
 		.recover = a8xx_recover,
 		.submit = a7xx_submit,
 		.active_ring = a6xx_active_ring,
+		.preempt_faulted = a6xx_preempt_faulted,
 		.irq = a8xx_irq,
 		.destroy = a6xx_destroy,
 		.gpu_busy = a8xx_gpu_busy,
