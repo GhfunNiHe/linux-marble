@@ -5,7 +5,8 @@
  * RAW10 over four D-PHY lanes at a 19.2 MHz MCLK. The firmware patch
  * and register sequences are from the Xiaomi Redmi Note 12 Turbo front
  * module (Sunny S5K3P9SP04). The 16:9 binned mode runs at 60 fps and
- * the 4:3 binned and full-resolution modes run at 30 fps.
+ * the other modes run at 30 fps. The wide remosaic mode uses the same
+ * vertical crop as the 16:9 binned mode with full-resolution timing.
  */
 #include <linux/clk.h>
 #include <linux/delay.h>
@@ -550,8 +551,7 @@ struct s5k3p9_mode {
 	u32 line_length;
 	u32 frame_length;
 	struct v4l2_rect crop;
-	u16 pll_mult;
-	u16 pll_div;
+	u8 link_freq_idx;
 	bool binned;
 };
 
@@ -560,7 +560,17 @@ static const s64 s5k3p9_link_freqs[] = {
 	272000000, 601600000, 716800000,
 };
 
-/* One mode per link frequency, in the same order. */
+static const struct {
+	u16 mult;
+	u16 div;
+} s5k3p9_pll[] = {
+	{ 85, 1 },
+	{ 94, 0 },
+	{ 112, 0 },
+};
+
+static_assert(ARRAY_SIZE(s5k3p9_pll) == ARRAY_SIZE(s5k3p9_link_freqs));
+
 static const struct s5k3p9_mode s5k3p9_modes[] = {
 	{
 		.width = 2304,
@@ -568,8 +578,7 @@ static const struct s5k3p9_mode s5k3p9_modes[] = {
 		.line_length = 7200,
 		.frame_length = 2588,
 		.crop = { 16, 24, 4624, 3456 },
-		.pll_mult = 85,
-		.pll_div = 1,
+		.link_freq_idx = 0,
 		.binned = true,
 	}, {
 		.width = 2304,
@@ -577,8 +586,7 @@ static const struct s5k3p9_mode s5k3p9_modes[] = {
 		.line_length = 5088,
 		.frame_length = 1832,
 		.crop = { 16, 456, 4624, 2592 },
-		.pll_mult = 94,
-		.pll_div = 0,
+		.link_freq_idx = 1,
 		.binned = true,
 	}, {
 		.width = 4608,
@@ -586,12 +594,16 @@ static const struct s5k3p9_mode s5k3p9_modes[] = {
 		.line_length = 5088,
 		.frame_length = 3663,
 		.crop = { 16, 24, 4624, 3456 },
-		.pll_mult = 112,
-		.pll_div = 0,
+		.link_freq_idx = 2,
+	}, {
+		.width = 4608,
+		.height = 2592,
+		.line_length = 5088,
+		.frame_length = 3663,
+		.crop = { 16, 456, 4624, 2592 },
+		.link_freq_idx = 2,
 	},
 };
-
-static_assert(ARRAY_SIZE(s5k3p9_modes) == ARRAY_SIZE(s5k3p9_link_freqs));
 
 struct s5k3p9 {
 	struct device *dev;
@@ -611,7 +623,7 @@ struct s5k3p9 {
 	struct v4l2_ctrl *link_freq;
 
 	struct s5k3p9_mode modes[ARRAY_SIZE(s5k3p9_modes)];
-	s64 link_freqs[ARRAY_SIZE(s5k3p9_link_freqs)];
+	unsigned long link_freq_bitmap;
 	unsigned int num_modes;
 	const struct s5k3p9_mode *mode;
 
@@ -695,10 +707,13 @@ static int s5k3p9_init_controls(struct s5k3p9 *s5k3p9)
 	v4l2_ctrl_handler_init(hdl, 10);
 
 	s5k3p9->link_freq = v4l2_ctrl_new_int_menu(hdl, NULL, V4L2_CID_LINK_FREQ,
-						   s5k3p9->num_modes - 1, 0,
-						   s5k3p9->link_freqs);
-	if (s5k3p9->link_freq)
+						   __fls(s5k3p9->link_freq_bitmap),
+						   mode->link_freq_idx,
+						   s5k3p9_link_freqs);
+	if (s5k3p9->link_freq) {
+		s5k3p9->link_freq->menu_skip_mask = ~s5k3p9->link_freq_bitmap;
 		s5k3p9->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	}
 
 	v4l2_ctrl_new_std(hdl, NULL, V4L2_CID_PIXEL_RATE, S5K3P9_PIXEL_RATE,
 			  S5K3P9_PIXEL_RATE, 1, S5K3P9_PIXEL_RATE);
@@ -821,8 +836,8 @@ static int s5k3p9_write_mode(struct s5k3p9 *s5k3p9)
 		{ CCI_REG16(0x030a), 0x0001 },
 		{ CCI_REG16(0x030c), 0x0000 },
 		{ CCI_REG16(0x030e), 0x0003 },
-		{ CCI_REG16(0x0310), mode->pll_mult },
-		{ CCI_REG16(0x0312), mode->pll_div },
+		{ CCI_REG16(0x0310), s5k3p9_pll[mode->link_freq_idx].mult },
+		{ CCI_REG16(0x0312), s5k3p9_pll[mode->link_freq_idx].div },
 		{ CCI_REG16(0x6028), 0x2000 },
 		{ CCI_REG16(0x602a), 0x16a6 },
 		{ CCI_REG16(0x6f12), 0x006c },
@@ -845,7 +860,7 @@ static int s5k3p9_write_mode(struct s5k3p9 *s5k3p9)
 				    ARRAY_SIZE(s5k3p9_remosaic_regs), &ret);
 
 	cci_multi_reg_write(s5k3p9->regmap, regs, ARRAY_SIZE(regs), &ret);
-	if (!mode->pll_div)
+	if (!s5k3p9_pll[mode->link_freq_idx].div)
 		cci_write(s5k3p9->regmap, S5K3P9_REG_PAGE, S5K3P9_PAGE_SENSOR, &ret);
 
 	return ret;
@@ -977,7 +992,7 @@ static int s5k3p9_update_mode_controls(struct s5k3p9 *s5k3p9)
 	u32 vblank = mode->frame_length - mode->height;
 	int ret;
 
-	ret = __v4l2_ctrl_s_ctrl(s5k3p9->link_freq, mode - s5k3p9->modes);
+	ret = __v4l2_ctrl_s_ctrl(s5k3p9->link_freq, mode->link_freq_idx);
 	if (ret)
 		return ret;
 
@@ -1168,7 +1183,6 @@ static int s5k3p9_parse_endpoint(struct s5k3p9 *s5k3p9)
 {
 	struct v4l2_fwnode_endpoint ep = { .bus_type = V4L2_MBUS_CSI2_DPHY };
 	struct fwnode_handle *endpoint;
-	unsigned long link_freq_bitmap;
 	unsigned int i;
 	int ret;
 
@@ -1193,14 +1207,15 @@ static int s5k3p9_parse_endpoint(struct s5k3p9 *s5k3p9)
 				       ep.nr_of_link_frequencies,
 				       s5k3p9_link_freqs,
 				       ARRAY_SIZE(s5k3p9_link_freqs),
-				       &link_freq_bitmap);
+				       &s5k3p9->link_freq_bitmap);
 	if (ret)
 		goto out;
 
-	/* Keep the format indices and the link frequency menu in sync. */
-	for_each_set_bit(i, &link_freq_bitmap, ARRAY_SIZE(s5k3p9_modes)) {
-		s5k3p9->modes[s5k3p9->num_modes] = s5k3p9_modes[i];
-		s5k3p9->link_freqs[s5k3p9->num_modes++] = s5k3p9_link_freqs[i];
+	for (i = 0; i < ARRAY_SIZE(s5k3p9_modes); i++) {
+		const struct s5k3p9_mode *mode = &s5k3p9_modes[i];
+
+		if (s5k3p9->link_freq_bitmap & BIT(mode->link_freq_idx))
+			s5k3p9->modes[s5k3p9->num_modes++] = *mode;
 	}
 	s5k3p9->mode = &s5k3p9->modes[0];
 out:
