@@ -2,11 +2,10 @@
 /*
  * Samsung S5K3P9 image sensor driver
  *
- * One fixed mode: 2304x1728 RAW10 (2x2 binned), 30 fps, four D-PHY lanes
- * at 544 Mbps from a 19.2 MHz MCLK. The register tables, including the
- * sensor firmware patch loaded through the indirect access window, are
- * the vendor sequences of a production camera module (Xiaomi Redmi Note
- * 12 Turbo front camera, S5K3P9SP04).
+ * RAW10 over four D-PHY lanes at a 19.2 MHz MCLK. The firmware patch
+ * and register sequences are from the Xiaomi Redmi Note 12 Turbo front
+ * module (Sunny S5K3P9SP04). The 16:9 binned mode runs at 60 fps and
+ * the 4:3 binned and full-resolution modes run at 30 fps.
  */
 #include <linux/clk.h>
 #include <linux/delay.h>
@@ -18,6 +17,7 @@
 #include <linux/units.h>
 
 #include <media/v4l2-cci.h>
+#include <media/v4l2-common.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-fwnode.h>
 #include <media/v4l2-subdev.h>
@@ -43,16 +43,8 @@
 #define S5K3P9_REG_WINDOW		0x6f12
 
 #define S5K3P9_MCLK_FREQ		(19200 * HZ_PER_KHZ)
-/*
- * PLL (MCLK 19.2 MHz): VT 19.2 MHz / 5 (0x0304) * 255 (0x0306) / 7
- * (0x0300) = 139.89 MHz, four pixels per clock; OP 19.2 MHz / 3 (0x030e)
- * * 85 (0x0310) = 544 Mbps per lane. Line length 7200 (0x0342), 2588
- * lines (0x0340): 30.03 fps.
- */
-#define S5K3P9_LINK_FREQ		272000000LL
+/* All modes use 19.2 MHz / 5 * 255 / 7 at four pixels per VT clock. */
 #define S5K3P9_PIXEL_RATE		559542857LL
-#define S5K3P9_LINE_LENGTH		7200
-#define S5K3P9_FRAME_LENGTH		2588
 #define S5K3P9_FRAME_LENGTH_MAX		0xffff
 
 #define S5K3P9_AUTOSUSPEND_MS		2000
@@ -67,13 +59,7 @@
 /* Pixel array addressed by the mode's crop (0x0344-0x034b). */
 #define S5K3P9_NATIVE_WIDTH		4640
 #define S5K3P9_NATIVE_HEIGHT		3488
-#define S5K3P9_CROP_LEFT		16
-#define S5K3P9_CROP_TOP			24
-#define S5K3P9_CROP_WIDTH		4624
-#define S5K3P9_CROP_HEIGHT		3456
 
-#define S5K3P9_WIDTH			2304
-#define S5K3P9_HEIGHT			1728
 #define S5K3P9_EXPOSURE_MARGIN		8
 #define S5K3P9_EXPOSURE_MIN		4
 #define S5K3P9_EXPOSURE_DEFAULT		1000
@@ -357,7 +343,7 @@ static const u8 s5k3p9_tnp[] = {
 	0x60, 0x47, 0x4c, 0xf2, 0x2d, 0x1c, 0xc0, 0xf2, 0x00, 0x0c, 0x60, 0x47,
 };
 
-static const struct cci_reg_sequence s5k3p9_mode_regs[] = {
+static const struct cci_reg_sequence s5k3p9_common_regs[] = {
 	{ CCI_REG16(0x6004), 0x0002 },
 	{ CCI_REG16(0x6028), 0x2000 },
 	{ CCI_REG16(0x602a), 0x16f0 },
@@ -476,6 +462,9 @@ static const struct cci_reg_sequence s5k3p9_mode_regs[] = {
 	{ CCI_REG16(0xb134), 0x0000 },
 	{ CCI_REG16(0xb136), 0x0000 },
 	{ CCI_REG16(0xb138), 0x0000 },
+};
+
+static const struct cci_reg_sequence s5k3p9_binned_regs[] = {
 	{ CCI_REG16(0x6028), 0x4000 },
 	{ CCI_REG16(0x6214), 0x7970 },
 	{ CCI_REG16(0x6218), 0x7150 },
@@ -509,46 +498,92 @@ static const struct cci_reg_sequence s5k3p9_mode_regs[] = {
 	{ CCI_REG16(0x602a), 0x1758 },
 	{ CCI_REG16(0x6f12), 0x0000 },
 	{ CCI_REG16(0x6028), 0x4000 },
-	{ CCI_REG16(0x0344), 0x0010 },
-	{ CCI_REG16(0x0346), 0x0018 },
-	{ CCI_REG16(0x0348), 0x121f },
-	{ CCI_REG16(0x034a), 0x0d97 },
-	{ CCI_REG16(0x034c), 0x0900 },
-	{ CCI_REG16(0x034e), 0x06c0 },
-	{ CCI_REG16(0x0350), 0x0004 },
-	{ CCI_REG16(0x0900), 0x0122 },
-	{ CCI_REG16(0x0380), 0x0002 },
-	{ CCI_REG16(0x0382), 0x0002 },
-	{ CCI_REG16(0x0384), 0x0002 },
-	{ CCI_REG16(0x0386), 0x0002 },
-	{ CCI_REG16(0x0404), 0x1000 },
-	{ CCI_REG16(0x0402), 0x1010 },
-	{ CCI_REG16(0x0400), 0x1010 },
-	{ CCI_REG16(0x0114), 0x0300 },
-	{ CCI_REG16(0x0110), 0x1002 },
-	{ CCI_REG16(0x0136), 0x1333 },
-	{ CCI_REG16(0x0300), 0x0007 },
-	{ CCI_REG16(0x0302), 0x0001 },
-	{ CCI_REG16(0x0304), 0x0005 },
-	{ CCI_REG16(0x0306), 0x00ff },
-	{ CCI_REG16(0x0308), 0x0008 },
-	{ CCI_REG16(0x030a), 0x0001 },
-	{ CCI_REG16(0x030c), 0x0000 },
-	{ CCI_REG16(0x030e), 0x0003 },
-	{ CCI_REG16(0x0310), 0x0055 },
-	{ CCI_REG16(0x0312), 0x0001 },
-	{ CCI_REG16(0x6028), 0x2000 },
-	{ CCI_REG16(0x602a), 0x16a6 },
-	{ CCI_REG16(0x6f12), 0x006c },
-	{ CCI_REG16(0x6028), 0x4000 },
-	{ CCI_REG16(0x0340), 0x0a1c },
-	{ CCI_REG16(0x0342), 0x1c20 },
-	{ CCI_REG16(0x0202), 0x0100 },
-	{ CCI_REG16(0x0200), 0x0100 },
-	{ CCI_REG16(0x021e), 0x0000 },
-	{ CCI_REG16(0x0d00), 0x0000 },
-	{ CCI_REG16(0x0d02), 0x0001 },
 };
+
+static const struct cci_reg_sequence s5k3p9_remosaic_regs[] = {
+	{ CCI_REG16(0x6028), 0x4000 },
+	{ CCI_REG16(0x6214), 0x7970 },
+	{ CCI_REG16(0x6218), 0x7150 },
+	{ CCI_REG16(0x6028), 0x2000 },
+	{ CCI_REG16(0x602a), 0x0ed6 },
+	{ CCI_REG16(0x6f12), 0x0100 },
+	{ CCI_REG16(0x602a), 0x1cf0 },
+	{ CCI_REG16(0x6f12), 0x0100 },
+	{ CCI_REG16(0x602a), 0x0e58 },
+	{ CCI_REG16(0x6f12), 0x0040 },
+	{ CCI_REG16(0x602a), 0x1694 },
+	{ CCI_REG16(0x6f12), 0x1b0f },
+	{ CCI_REG16(0x602a), 0x16aa },
+	{ CCI_REG16(0x6f12), 0x009d },
+	{ CCI_REG16(0x6f12), 0x0007 },
+	{ CCI_REG16(0x602a), 0x1098 },
+	{ CCI_REG16(0x6f12), 0x000a },
+	{ CCI_REG16(0x602a), 0x2690 },
+	{ CCI_REG16(0x6f12), 0x0000 },
+	{ CCI_REG16(0x6f12), 0x0055 },
+	{ CCI_REG16(0x602a), 0x16a8 },
+	{ CCI_REG16(0x6f12), 0x38cd },
+	{ CCI_REG16(0x602a), 0x108c },
+	{ CCI_REG16(0x6f12), 0x0003 },
+	{ CCI_REG16(0x602a), 0x10cc },
+	{ CCI_REG16(0x6f12), 0x0008 },
+	{ CCI_REG16(0x602a), 0x10d0 },
+	{ CCI_REG16(0x6f12), 0x000f },
+	{ CCI_REG16(0x602a), 0x0f50 },
+	{ CCI_REG16(0x6f12), 0x0200 },
+	{ CCI_REG16(0x602a), 0x1758 },
+	{ CCI_REG16(0x6f12), 0x0020 },
+	{ CCI_REG16(0x6028), 0x4000 },
+};
+
+struct s5k3p9_mode {
+	u32 width;
+	u32 height;
+	u32 line_length;
+	u32 frame_length;
+	struct v4l2_rect crop;
+	u16 pll_mult;
+	u16 pll_div;
+	bool binned;
+};
+
+/* Link clock = 19.2 MHz / 3 * 0x0310 / (1 << 0x0312). */
+static const s64 s5k3p9_link_freqs[] = {
+	272000000, 601600000, 716800000,
+};
+
+/* One mode per link frequency, in the same order. */
+static const struct s5k3p9_mode s5k3p9_modes[] = {
+	{
+		.width = 2304,
+		.height = 1728,
+		.line_length = 7200,
+		.frame_length = 2588,
+		.crop = { 16, 24, 4624, 3456 },
+		.pll_mult = 85,
+		.pll_div = 1,
+		.binned = true,
+	}, {
+		.width = 2304,
+		.height = 1296,
+		.line_length = 5088,
+		.frame_length = 1832,
+		.crop = { 16, 456, 4624, 2592 },
+		.pll_mult = 94,
+		.pll_div = 0,
+		.binned = true,
+	}, {
+		.width = 4608,
+		.height = 3456,
+		.line_length = 5088,
+		.frame_length = 3663,
+		.crop = { 16, 24, 4624, 3456 },
+		.pll_mult = 112,
+		.pll_div = 0,
+	},
+};
+
+static_assert(ARRAY_SIZE(s5k3p9_modes) == ARRAY_SIZE(s5k3p9_link_freqs));
 
 struct s5k3p9 {
 	struct device *dev;
@@ -564,6 +599,13 @@ struct s5k3p9 {
 	struct v4l2_ctrl_handler ctrls;
 	struct v4l2_ctrl *exposure;
 	struct v4l2_ctrl *vblank;
+	struct v4l2_ctrl *hblank;
+	struct v4l2_ctrl *link_freq;
+
+	struct s5k3p9_mode modes[ARRAY_SIZE(s5k3p9_modes)];
+	s64 link_freqs[ARRAY_SIZE(s5k3p9_link_freqs)];
+	unsigned int num_modes;
+	const struct s5k3p9_mode *mode;
 
 	ktime_t power_off_time;
 };
@@ -580,7 +622,7 @@ static int s5k3p9_set_ctrl(struct v4l2_ctrl *ctrl)
 
 	if (ctrl->id == V4L2_CID_VBLANK) {
 		/* Keep the exposure within the new frame length. */
-		u32 max = S5K3P9_HEIGHT + ctrl->val - S5K3P9_EXPOSURE_MARGIN;
+		u32 max = s5k3p9->mode->height + ctrl->val - S5K3P9_EXPOSURE_MARGIN;
 
 		ret = __v4l2_ctrl_modify_range(s5k3p9->exposure,
 					       s5k3p9->exposure->minimum, max,
@@ -608,7 +650,7 @@ static int s5k3p9_set_ctrl(struct v4l2_ctrl *ctrl)
 		break;
 	case V4L2_CID_VBLANK:
 		cci_write(s5k3p9->regmap, S5K3P9_REG_FRAME_LENGTH,
-			  S5K3P9_HEIGHT + ctrl->val, &ret);
+			  s5k3p9->mode->height + ctrl->val, &ret);
 		break;
 	case V4L2_CID_TEST_PATTERN:
 		cci_write(s5k3p9->regmap, S5K3P9_REG_TEST_PATTERN,
@@ -629,15 +671,13 @@ static const struct v4l2_ctrl_ops s5k3p9_ctrl_ops = {
 	.s_ctrl = s5k3p9_set_ctrl,
 };
 
-static const s64 s5k3p9_link_freq = S5K3P9_LINK_FREQ;
-
 static int s5k3p9_init_controls(struct s5k3p9 *s5k3p9)
 {
 	struct v4l2_ctrl_handler *hdl = &s5k3p9->ctrls;
 	struct v4l2_fwnode_device_properties props;
-	struct v4l2_ctrl *ctrl;
-	u32 hblank = S5K3P9_LINE_LENGTH - S5K3P9_WIDTH;
-	u32 vblank = S5K3P9_FRAME_LENGTH - S5K3P9_HEIGHT;
+	const struct s5k3p9_mode *mode = s5k3p9->mode;
+	u32 hblank = mode->line_length - mode->width;
+	u32 vblank = mode->frame_length - mode->height;
 	int ret;
 
 	ret = v4l2_fwnode_device_parse(s5k3p9->dev, &props);
@@ -646,28 +686,29 @@ static int s5k3p9_init_controls(struct s5k3p9 *s5k3p9)
 
 	v4l2_ctrl_handler_init(hdl, 10);
 
-	ctrl = v4l2_ctrl_new_int_menu(hdl, NULL, V4L2_CID_LINK_FREQ, 0, 0,
-				      &s5k3p9_link_freq);
-	if (ctrl)
-		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	s5k3p9->link_freq = v4l2_ctrl_new_int_menu(hdl, NULL, V4L2_CID_LINK_FREQ,
+						   s5k3p9->num_modes - 1, 0,
+						   s5k3p9->link_freqs);
+	if (s5k3p9->link_freq)
+		s5k3p9->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
 	v4l2_ctrl_new_std(hdl, NULL, V4L2_CID_PIXEL_RATE, S5K3P9_PIXEL_RATE,
 			  S5K3P9_PIXEL_RATE, 1, S5K3P9_PIXEL_RATE);
 
-	ctrl = v4l2_ctrl_new_std(hdl, NULL, V4L2_CID_HBLANK, hblank, hblank, 1,
-				 hblank);
-	if (ctrl)
-		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	s5k3p9->hblank = v4l2_ctrl_new_std(hdl, NULL, V4L2_CID_HBLANK, hblank,
+					   hblank, 1, hblank);
+	if (s5k3p9->hblank)
+		s5k3p9->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
 	s5k3p9->vblank = v4l2_ctrl_new_std(hdl, &s5k3p9_ctrl_ops,
 					   V4L2_CID_VBLANK, vblank,
-					   S5K3P9_FRAME_LENGTH_MAX - S5K3P9_HEIGHT,
+					   S5K3P9_FRAME_LENGTH_MAX - mode->height,
 					   1, vblank);
 
 	s5k3p9->exposure = v4l2_ctrl_new_std(hdl, &s5k3p9_ctrl_ops,
 					     V4L2_CID_EXPOSURE,
 					     S5K3P9_EXPOSURE_MIN,
-					     S5K3P9_FRAME_LENGTH -
+					     mode->frame_length -
 					     S5K3P9_EXPOSURE_MARGIN,
 					     1, S5K3P9_EXPOSURE_DEFAULT);
 
@@ -740,6 +781,68 @@ static int s5k3p9_write_window(struct s5k3p9 *s5k3p9, const u8 *data,
 	return 0;
 }
 
+static int s5k3p9_write_mode(struct s5k3p9 *s5k3p9)
+{
+	const struct s5k3p9_mode *mode = s5k3p9->mode;
+	const struct v4l2_rect *crop = &mode->crop;
+	u16 step = mode->binned ? 2 : 1;
+	const struct cci_reg_sequence regs[] = {
+		{ CCI_REG16(0x0344), crop->left },
+		{ CCI_REG16(0x0346), crop->top },
+		{ CCI_REG16(0x0348), crop->left + crop->width - 1 },
+		{ CCI_REG16(0x034a), crop->top + crop->height - 1 },
+		{ CCI_REG16(0x034c), mode->width },
+		{ CCI_REG16(0x034e), mode->height },
+		{ CCI_REG16(0x0350), mode->binned ? 4 : 8 },
+		{ CCI_REG16(0x0900), mode->binned ? 0x0122 : 0x0011 },
+		{ CCI_REG16(0x0380), step },
+		{ CCI_REG16(0x0382), step },
+		{ CCI_REG16(0x0384), step },
+		{ CCI_REG16(0x0386), step },
+		{ CCI_REG16(0x0404), 0x1000 },
+		{ CCI_REG16(0x0402), 0x1010 },
+		{ CCI_REG16(0x0400), 0x1010 },
+		{ CCI_REG16(0x0114), 0x0300 },
+		{ CCI_REG16(0x0110), 0x1002 },
+		{ CCI_REG16(0x0136), 0x1333 },
+		{ CCI_REG16(0x0300), 0x0007 },
+		{ CCI_REG16(0x0302), 0x0001 },
+		{ CCI_REG16(0x0304), 0x0005 },
+		{ CCI_REG16(0x0306), 0x00ff },
+		{ CCI_REG16(0x0308), 0x0008 },
+		{ CCI_REG16(0x030a), 0x0001 },
+		{ CCI_REG16(0x030c), 0x0000 },
+		{ CCI_REG16(0x030e), 0x0003 },
+		{ CCI_REG16(0x0310), mode->pll_mult },
+		{ CCI_REG16(0x0312), mode->pll_div },
+		{ CCI_REG16(0x6028), 0x2000 },
+		{ CCI_REG16(0x602a), 0x16a6 },
+		{ CCI_REG16(0x6f12), 0x006c },
+		{ CCI_REG16(0x6028), 0x4000 },
+		{ CCI_REG16(0x0340), mode->frame_length },
+		{ CCI_REG16(0x0342), mode->line_length },
+		{ CCI_REG16(0x0202), 0x0100 },
+		{ CCI_REG16(0x0200), 0x0100 },
+		{ CCI_REG16(0x021e), 0x0000 },
+		{ CCI_REG16(0x0d00), 0x0000 },
+		{ CCI_REG16(0x0d02), 0x0001 },
+	};
+	int ret = 0;
+
+	if (mode->binned)
+		cci_multi_reg_write(s5k3p9->regmap, s5k3p9_binned_regs,
+				    ARRAY_SIZE(s5k3p9_binned_regs), &ret);
+	else
+		cci_multi_reg_write(s5k3p9->regmap, s5k3p9_remosaic_regs,
+				    ARRAY_SIZE(s5k3p9_remosaic_regs), &ret);
+
+	cci_multi_reg_write(s5k3p9->regmap, regs, ARRAY_SIZE(regs), &ret);
+	if (!mode->pll_div)
+		cci_write(s5k3p9->regmap, S5K3P9_REG_PAGE, S5K3P9_PAGE_SENSOR, &ret);
+
+	return ret;
+}
+
 static int s5k3p9_enable_streams(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_state *state, u32 pad,
 				 u64 streams_mask)
@@ -767,8 +870,10 @@ static int s5k3p9_enable_streams(struct v4l2_subdev *sd,
 		ret = s5k3p9_write_window(s5k3p9, s5k3p9_tnp,
 					  ARRAY_SIZE(s5k3p9_tnp));
 	if (!ret)
-		ret = cci_multi_reg_write(s5k3p9->regmap, s5k3p9_mode_regs,
-					  ARRAY_SIZE(s5k3p9_mode_regs), NULL);
+		ret = cci_multi_reg_write(s5k3p9->regmap, s5k3p9_common_regs,
+					  ARRAY_SIZE(s5k3p9_common_regs), NULL);
+	if (!ret)
+		ret = s5k3p9_write_mode(s5k3p9);
 	if (ret)
 		goto err_init;
 
@@ -810,10 +915,11 @@ static int s5k3p9_disable_streams(struct v4l2_subdev *sd,
 	return ret;
 }
 
-static void s5k3p9_fill_format(struct v4l2_mbus_framefmt *fmt)
+static void s5k3p9_fill_format(struct v4l2_mbus_framefmt *fmt,
+			       const struct s5k3p9_mode *mode)
 {
-	fmt->width = S5K3P9_WIDTH;
-	fmt->height = S5K3P9_HEIGHT;
+	fmt->width = mode->width;
+	fmt->height = mode->height;
 	fmt->code = S5K3P9_MBUS_CODE;
 	fmt->field = V4L2_FIELD_NONE;
 	fmt->colorspace = V4L2_COLORSPACE_RAW;
@@ -838,15 +944,50 @@ static int s5k3p9_enum_frame_size(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_state *state,
 				  struct v4l2_subdev_frame_size_enum *fse)
 {
-	if (fse->index || fse->code != S5K3P9_MBUS_CODE)
+	struct s5k3p9 *s5k3p9 = to_s5k3p9(sd);
+	const struct s5k3p9_mode *mode;
+
+	if (fse->index >= s5k3p9->num_modes || fse->code != S5K3P9_MBUS_CODE)
 		return -EINVAL;
 
-	fse->min_width = S5K3P9_WIDTH;
-	fse->max_width = S5K3P9_WIDTH;
-	fse->min_height = S5K3P9_HEIGHT;
-	fse->max_height = S5K3P9_HEIGHT;
+	mode = &s5k3p9->modes[fse->index];
+	fse->min_width = mode->width;
+	fse->max_width = mode->width;
+	fse->min_height = mode->height;
+	fse->max_height = mode->height;
 
 	return 0;
+}
+
+static int s5k3p9_update_mode_controls(struct s5k3p9 *s5k3p9)
+{
+	const struct s5k3p9_mode *mode = s5k3p9->mode;
+	u32 hblank = mode->line_length - mode->width;
+	u32 vblank = mode->frame_length - mode->height;
+	int ret;
+
+	ret = __v4l2_ctrl_s_ctrl(s5k3p9->link_freq, mode - s5k3p9->modes);
+	if (ret)
+		return ret;
+
+	ret = __v4l2_ctrl_modify_range(s5k3p9->hblank, hblank, hblank, 1, hblank);
+	if (ret)
+		return ret;
+
+	ret = __v4l2_ctrl_modify_range(s5k3p9->vblank, vblank,
+				       S5K3P9_FRAME_LENGTH_MAX - mode->height,
+				       1, vblank);
+	if (ret)
+		return ret;
+
+	ret = __v4l2_ctrl_s_ctrl(s5k3p9->vblank, vblank);
+	if (ret)
+		return ret;
+
+	/* VBLANK may be unchanged even though the frame height changed. */
+	return __v4l2_ctrl_modify_range(s5k3p9->exposure, S5K3P9_EXPOSURE_MIN,
+					mode->frame_length - S5K3P9_EXPOSURE_MARGIN,
+					1, S5K3P9_EXPOSURE_DEFAULT);
 }
 
 static int s5k3p9_set_format(struct v4l2_subdev *sd,
@@ -854,7 +995,30 @@ static int s5k3p9_set_format(struct v4l2_subdev *sd,
 			     struct v4l2_subdev_state *state,
 			     struct v4l2_subdev_format *fmt)
 {
-	s5k3p9_fill_format(&fmt->format);
+	struct s5k3p9 *s5k3p9 = to_s5k3p9(sd);
+	const struct s5k3p9_mode *mode;
+	int ret;
+
+	mode = v4l2_find_nearest_size(s5k3p9->modes, s5k3p9->num_modes,
+				      width, height, fmt->format.width,
+				      fmt->format.height);
+	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE && mode != s5k3p9->mode) {
+		const struct s5k3p9_mode *previous = s5k3p9->mode;
+
+		if (v4l2_subdev_is_streaming(sd))
+			return -EBUSY;
+
+		s5k3p9->mode = mode;
+		ret = s5k3p9_update_mode_controls(s5k3p9);
+		if (ret) {
+			s5k3p9->mode = previous;
+			s5k3p9_update_mode_controls(s5k3p9);
+			return ret;
+		}
+	}
+
+	s5k3p9_fill_format(&fmt->format, mode);
+	*v4l2_subdev_state_get_crop(state, 0) = mode->crop;
 	*v4l2_subdev_state_get_format(state, 0) = fmt->format;
 
 	return 0;
@@ -867,11 +1031,10 @@ static int s5k3p9_get_selection(struct v4l2_subdev *sd,
 {
 	switch (sel->target) {
 	case V4L2_SEL_TGT_CROP:
+		sel->r = *v4l2_subdev_state_get_crop(state, 0);
+		return 0;
 	case V4L2_SEL_TGT_CROP_DEFAULT:
-		sel->r.left = S5K3P9_CROP_LEFT;
-		sel->r.top = S5K3P9_CROP_TOP;
-		sel->r.width = S5K3P9_CROP_WIDTH;
-		sel->r.height = S5K3P9_CROP_HEIGHT;
+		sel->r = s5k3p9_modes[0].crop;
 		return 0;
 	case V4L2_SEL_TGT_CROP_BOUNDS:
 	case V4L2_SEL_TGT_NATIVE_SIZE:
@@ -888,7 +1051,10 @@ static int s5k3p9_get_selection(struct v4l2_subdev *sd,
 static int s5k3p9_init_state(struct v4l2_subdev *sd,
 			     struct v4l2_subdev_state *state)
 {
-	s5k3p9_fill_format(v4l2_subdev_state_get_format(state, 0));
+	const struct s5k3p9_mode *mode = &to_s5k3p9(sd)->modes[0];
+
+	s5k3p9_fill_format(v4l2_subdev_state_get_format(state, 0), mode);
+	*v4l2_subdev_state_get_crop(state, 0) = mode->crop;
 
 	return 0;
 }
@@ -992,6 +1158,7 @@ static int s5k3p9_parse_endpoint(struct s5k3p9 *s5k3p9)
 	struct v4l2_fwnode_endpoint ep = { .bus_type = V4L2_MBUS_CSI2_DPHY };
 	struct fwnode_handle *endpoint;
 	unsigned long link_freq_bitmap;
+	unsigned int i;
 	int ret;
 
 	endpoint = fwnode_graph_get_endpoint_by_id(dev_fwnode(s5k3p9->dev), 0, 0,
@@ -1013,7 +1180,18 @@ static int s5k3p9_parse_endpoint(struct s5k3p9 *s5k3p9)
 
 	ret = v4l2_link_freq_to_bitmap(s5k3p9->dev, ep.link_frequencies,
 				       ep.nr_of_link_frequencies,
-				       &s5k3p9_link_freq, 1, &link_freq_bitmap);
+				       s5k3p9_link_freqs,
+				       ARRAY_SIZE(s5k3p9_link_freqs),
+				       &link_freq_bitmap);
+	if (ret)
+		goto out;
+
+	/* Keep the format indices and the link frequency menu in sync. */
+	for_each_set_bit(i, &link_freq_bitmap, ARRAY_SIZE(s5k3p9_modes)) {
+		s5k3p9->modes[s5k3p9->num_modes] = s5k3p9_modes[i];
+		s5k3p9->link_freqs[s5k3p9->num_modes++] = s5k3p9_link_freqs[i];
+	}
+	s5k3p9->mode = &s5k3p9->modes[0];
 out:
 	v4l2_fwnode_endpoint_free(&ep);
 	return ret;
