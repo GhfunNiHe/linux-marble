@@ -588,27 +588,29 @@ static u32 imx355_get_format_code(struct imx355 *imx355)
 	return code;
 }
 
+static int imx355_update_exposure_range(struct imx355 *imx355, u32 fll)
+{
+	u32 max = fll - IMX355_EXPOSURE_OFFSET;
+
+	return __v4l2_ctrl_modify_range(imx355->exposure, IMX355_EXPOSURE_MIN,
+					max, IMX355_EXPOSURE_STEP, max);
+}
+
 static int imx355_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct imx355 *imx355 = container_of(ctrl->handler,
 					     struct imx355, ctrl_handler);
 	const struct v4l2_mbus_framefmt *format = NULL;
 	struct v4l2_subdev_state *state;
-	s64 max;
 	int ret;
 
 	state = v4l2_subdev_get_locked_active_state(&imx355->sd);
 	format = v4l2_subdev_state_get_format(state, 0);
 
-	/* Propagate change of current control to all related controls */
-	switch (ctrl->id) {
-	case V4L2_CID_VBLANK:
-		/* Update max exposure while meeting expected vblanking */
-		max = format->height + ctrl->val - IMX355_EXPOSURE_OFFSET;
-		__v4l2_ctrl_modify_range(imx355->exposure,
-					 imx355->exposure->minimum,
-					 max, imx355->exposure->step, max);
-		break;
+	if (ctrl->id == V4L2_CID_VBLANK) {
+		ret = imx355_update_exposure_range(imx355, format->height + ctrl->val);
+		if (ret)
+			return ret;
 	}
 
 	/*
@@ -746,11 +748,23 @@ imx355_set_pad_format(struct v4l2_subdev *sd,
 	crop->top = mode->crop.top;
 
 	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE) {
+		s32 vblank = mode->fll_def - mode->height;
+		int ret;
+
 		/* Update limits and set FPS to default */
-		__v4l2_ctrl_modify_range(imx355->vblank, IMX355_VBLANK_MIN,
-					 IMX355_FLL_MAX - mode->height, 1,
-					 mode->fll_def - mode->height);
-		__v4l2_ctrl_s_ctrl(imx355->vblank, mode->fll_def - mode->height);
+		ret = __v4l2_ctrl_modify_range(imx355->vblank, IMX355_VBLANK_MIN,
+					       IMX355_FLL_MAX - mode->height,
+					       1, vblank);
+		if (ret)
+			return ret;
+
+		/* An unchanged VBLANK skips .s_ctrl even if height changed. */
+		if (imx355->vblank->val == vblank)
+			ret = imx355_update_exposure_range(imx355, mode->fll_def);
+		else
+			ret = __v4l2_ctrl_s_ctrl(imx355->vblank, vblank);
+		if (ret)
+			return ret;
 
 		h_blank = mode->llp - mode->width;
 
