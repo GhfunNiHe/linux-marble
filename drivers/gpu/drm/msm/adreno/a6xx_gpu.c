@@ -1503,7 +1503,7 @@ static int hw_init(struct msm_gpu *gpu)
 
 		a6xx_flush(gpu, gpu->rb[0]);
 		if (!a6xx_idle(gpu, gpu->rb[0]))
-			return -EINVAL;
+			ret = -EINVAL;
 	} else if (ret == -ENODEV) {
 		/*
 		 * This device does not use zap shader (but print a warning
@@ -1515,16 +1515,15 @@ static int hw_init(struct msm_gpu *gpu)
 			"Zap shader not enabled - using SECVID_TRUST_CNTL instead\n");
 		gpu_write(gpu, REG_A6XX_RBBM_SECVID_TRUST_CNTL, 0x0);
 		ret = 0;
-	} else {
-		return ret;
 	}
 
 out:
 	if (adreno_has_gmu_wrapper(adreno_gpu))
 		return ret;
 
-	/* Last step - yield the ringbuffer */
-	a7xx_preempt_start(gpu);
+	/* Only yield the ringbuffer once the command processor is ready. */
+	if (!ret)
+		ret = a7xx_preempt_start(gpu);
 
 	/*
 	 * Tell the GMU that we are done touching the GPU and it can start power
